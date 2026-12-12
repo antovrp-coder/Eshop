@@ -1,34 +1,19 @@
+// Package idempotency deduplicates retried write operations using Redis-backed TTL locks.
 package idempotency
-
-/**
- * ============================================================================
- * PACKAGE: internal/pkg/idempotency
- * TECHNOLOGY: Redis In-Memory Locks / In-Memory State Machine
- * PATTERN: Idempotency Key Gatekeeper
- * 
- * WHY IDEMPOTENCY IS MANDATORY IN E-COMMERCE:
- * In unreliable network environments (mobile networks, retrying clients), duplicate HTTP
- * requests or gRPC calls can result in double-charging credit cards or double-decrementing stock.
- * 
- * THE IDEMPOTENCY PATTERN:
- * 1. The client supplies an `Idempotency-Key` header with every mutating action.
- * 2. The server acquires a lock on `idempotency:<key>`.
- * 3. If key is in-flight (PENDING), second request is rejected with 409 Conflict.
- * 4. Once executed, the resulting response is cached with a 24-hour TTL.
- * 5. Subsequent duplicate requests receive the cached result with zero side-effects.
- * ============================================================================
- */
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"sync"
+	"fmt"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 var (
 	ErrDuplicateRequest = errors.New("idempotency key is currently being processed")
-	ErrKeyExpired        = errors.New("idempotency key has expired")
+	ErrKeyExpired       = errors.New("idempotency key has expired")
 )
 
 type ExecutionStatus string
@@ -40,89 +25,90 @@ const (
 )
 
 type Record struct {
-	Key       string
-	Status    ExecutionStatus
-	Response  []byte
-	CreatedAt time.Time
-	ExpiresAt time.Time
+	Key       string          `json:"key"`
+	Status    ExecutionStatus `json:"status"`
+	Response  []byte          `json:"response,omitempty"`
+	CreatedAt time.Time       `json:"created_at"`
+	ExpiresAt time.Time       `json:"expires_at"`
 }
 
 type Manager struct {
-	mu      sync.RWMutex
-	records map[string]*Record
-	ttl     time.Duration
+	rdb redis.Cmdable
+	ttl time.Duration
 }
 
-func NewManager(ttl time.Duration) *Manager {
-	m := &Manager{
-		records: make(map[string]*Record),
-		ttl:     ttl,
+func NewManager(rdb redis.Cmdable, ttl time.Duration) *Manager {
+	if ttl <= 0 {
+		ttl = 24 * time.Hour
 	}
-
-	// Background cleanup for expired keys
-	go func() {
-		ticker := time.NewTicker(10 * time.Minute)
-		for range ticker.C {
-			m.cleanup()
-		}
-	}()
-
-	return m
+	return &Manager{
+		rdb: rdb,
+		ttl: ttl,
+	}
 }
 
-// LockOrGet checks if key is already processed or locks it for current execution.
+func redisKey(key string) string {
+	return "idempotency:" + key
+}
+
+// LockOrGet atomically claims an idempotency key in Redis or returns an existing completed record.
 func (m *Manager) LockOrGet(ctx context.Context, key string) (*Record, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	now := time.Now()
-	if rec, exists := m.records[key]; exists {
-		if now.After(rec.ExpiresAt) {
-			delete(m.records, key)
-		} else {
-			if rec.Status == StatusPending {
-				return nil, ErrDuplicateRequest
-			}
-			return rec, nil // Return cached result
-		}
-	}
-
-	// Create pending record
-	newRec := &Record{
+	now := time.Now().UTC()
+	pending := &Record{
 		Key:       key,
 		Status:    StatusPending,
 		CreatedAt: now,
 		ExpiresAt: now.Add(m.ttl),
 	}
-	m.records[key] = newRec
-	return nil, nil // Nil record indicates caller should execute the logic
-}
-
-// Complete saves the execution response for future replays.
-func (m *Manager) Complete(ctx context.Context, key string, response []byte) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if rec, exists := m.records[key]; exists {
-		rec.Status = StatusCompleted
-		rec.Response = response
+	payload, err := json.Marshal(pending)
+	if err != nil {
+		return nil, fmt.Errorf("marshal idempotency record: %w", err)
 	}
-}
 
-// Fail unlocks the key if the downstream action failed so the client can retry.
-func (m *Manager) Fail(ctx context.Context, key string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.records, key)
-}
-
-func (m *Manager) cleanup() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	now := time.Now()
-	for k, rec := range m.records {
-		if now.After(rec.ExpiresAt) {
-			delete(m.records, k)
-		}
+	acquired, err := m.rdb.SetNX(ctx, redisKey(key), payload, m.ttl).Result()
+	if err != nil {
+		return nil, fmt.Errorf("redis idempotency lock: %w", err)
 	}
+	if acquired {
+		return nil, nil
+	}
+
+	raw, err := m.rdb.Get(ctx, redisKey(key)).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return nil, ErrKeyExpired
+	}
+	if err != nil {
+		return nil, fmt.Errorf("redis idempotency get: %w", err)
+	}
+
+	var existing Record
+	if err := json.Unmarshal(raw, &existing); err != nil {
+		return nil, fmt.Errorf("unmarshal idempotency record: %w", err)
+	}
+	if existing.Status == StatusPending {
+		return nil, ErrDuplicateRequest
+	}
+	return &existing, nil
+}
+
+// Complete stores the execution result in Redis for subsequent replay.
+func (m *Manager) Complete(ctx context.Context, key string, response []byte) error {
+	now := time.Now().UTC()
+	rec := &Record{
+		Key:       key,
+		Status:    StatusCompleted,
+		Response:  response,
+		CreatedAt: now,
+		ExpiresAt: now.Add(m.ttl),
+	}
+	payload, err := json.Marshal(rec)
+	if err != nil {
+		return fmt.Errorf("marshal completed record: %w", err)
+	}
+	return m.rdb.Set(ctx, redisKey(key), payload, m.ttl).Err()
+}
+
+// Fail removes the lock from Redis so the client can safely retry.
+func (m *Manager) Fail(ctx context.Context, key string) error {
+	return m.rdb.Del(ctx, redisKey(key)).Err()
 }

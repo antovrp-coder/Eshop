@@ -1,18 +1,12 @@
+// Package service provides product and category lookups backed by PostgreSQL.
 package service
-
-/**
- * ============================================================================
- * SERVICE: Catalog Application Service
- * BOUNDED CONTEXT: Catalog
- * TECHNOLOGY: PostgreSQL (`Eshop` db) + Redis Hot Cache
- * ============================================================================
- */
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
-	"sync"
-	"time"
+	"fmt"
 
 	"github.com/stylehome/eshop/internal/catalog/domain"
 )
@@ -23,258 +17,257 @@ var (
 )
 
 type Service struct {
-	mu         sync.RWMutex
-	products   map[string]*domain.Product   // ID -> Product
-	slugMap    map[string]string            // Slug -> ID
-	categories map[string]*domain.Category  // Slug -> Category
+	db *sql.DB
 }
 
-func NewService() *Service {
-	s := &Service{
-		products:   make(map[string]*domain.Product),
-		slugMap:    make(map[string]string),
-		categories: make(map[string]*domain.Category),
-	}
-	s.seedCatalog()
-	return s
-}
-
-func (s *Service) seedCatalog() {
-	// Categories
-	cats := []*domain.Category{
-		{ID: "cat_living", Name: "Living Room", Slug: "living-room", Description: "Architectural seating, sofas, and coffee tables.", ImageURL: "https://images.unsplash.com/photo-1555041469-a586c61ea9bc?auto=format&fit=crop&w=800&q=80"},
-		{ID: "cat_lighting", Name: "Modern Lighting", Slug: "lighting", Description: "Pendant lights, Scandinavian floor lamps, and sconces.", ImageURL: "https://images.unsplash.com/photo-1507473885765-e6ed057f782c?auto=format&fit=crop&w=800&q=80"},
-		{ID: "cat_workspace", Name: "Study & Office", Slug: "workspace", Description: "Ergonomic oak desks, chairs, and acoustic storage.", ImageURL: "https://images.unsplash.com/photo-1518455027359-f3f8164ba6bd?auto=format&fit=crop&w=800&q=80"},
-		{ID: "cat_decor", Name: "Art & Ceramics", Slug: "art-decor", Description: "Handmade vases, stoneware accents, and tactile textiles.", ImageURL: "https://images.unsplash.com/photo-1612196808214-b8e1d6145a8c?auto=format&fit=crop&w=800&q=80"},
-	}
-	for _, c := range cats {
-		s.categories[c.Slug] = c
-	}
-
-	// Curated StyleHome Products
-	prods := []*domain.Product{
-		{
-			ID: "prod_001",
-			Title: "Aethelgard Velvet Sectional Sofa",
-			Slug: "aethelgard-velvet-sectional-sofa",
-			Description: "Deep-seated modular sofa tailored in Italian velvet with solid FSC-certified walnut legs and feather-down wrap cushions.",
-			Brand: "StyleHome Atelier",
-			CategorySlug: "living-room",
-			Tags: []string{"sofa", "velvet", "living", "luxury"},
-			BasePriceCents: 249900, // $2,499.00
-			Currency: "USD",
-			FeaturedImage: "https://images.unsplash.com/photo-1555041469-a586c61ea9bc?auto=format&fit=crop&w=1000&q=80",
-			Images: []string{
-				"https://images.unsplash.com/photo-1555041469-a586c61ea9bc?auto=format&fit=crop&w=1000&q=80",
-				"https://images.unsplash.com/photo-1493663284031-b7e3aefcae8e?auto=format&fit=crop&w=1000&q=80",
-			},
-			AverageRating: 4.9,
-			ReviewCount: 84,
-			IsFeatured: true,
-			Variants: []domain.ProductVariant{
-				{
-					ID: "var_001_blu",
-					SKU: "VELVET-SOFA-BLU",
-					Title: "Midnight Navy / Right Sectional",
-					PriceCents: 249900,
-					CompareAtPriceCents: 289900,
-					InStock: true,
-					ImageURL: "https://images.unsplash.com/photo-1555041469-a586c61ea9bc?auto=format&fit=crop&w=1000&q=80",
-					Attributes: []domain.ProductAttribute{
-						{Name: "Color", Value: "Midnight Navy"},
-						{Name: "Configuration", Value: "Right-Facing"},
-					},
-				},
-				{
-					ID: "var_001_grn",
-					SKU: "VELVET-SOFA-GRN",
-					Title: "Forest Emerald / Left Sectional",
-					PriceCents: 259900,
-					InStock: true,
-					ImageURL: "https://images.unsplash.com/photo-1493663284031-b7e3aefcae8e?auto=format&fit=crop&w=1000&q=80",
-					Attributes: []domain.ProductAttribute{
-						{Name: "Color", Value: "Forest Emerald"},
-						{Name: "Configuration", Value: "Left-Facing"},
-					},
-				},
-			},
-			CreatedAt: time.Now().Add(-30 * 24 * time.Hour),
-		},
-		{
-			ID: "prod_002",
-			Title: "Lumen Minimalist Oak Dining Table",
-			Slug: "lumen-minimalist-oak-dining-table",
-			Description: "Crafted from single-origin white oak with soft chamfered edges and concealed structural steel braces.",
-			Brand: "Nordic Forms",
-			CategorySlug: "living-room",
-			Tags: []string{"table", "oak", "minimalist", "dining"},
-			BasePriceCents: 125000, // $1,250.00
-			Currency: "USD",
-			FeaturedImage: "https://images.unsplash.com/photo-1577140917170-285929fb55b7?auto=format&fit=crop&w=1000&q=80",
-			Images: []string{
-				"https://images.unsplash.com/photo-1577140917170-285929fb55b7?auto=format&fit=crop&w=1000&q=80",
-			},
-			AverageRating: 4.8,
-			ReviewCount: 52,
-			IsFeatured: true,
-			Variants: []domain.ProductVariant{
-				{
-					ID: "var_002_72",
-					SKU: "LUMEN-OAK-01",
-					Title: "72 inch / Natural Oak",
-					PriceCents: 125000,
-					InStock: true,
-					ImageURL: "https://images.unsplash.com/photo-1577140917170-285929fb55b7?auto=format&fit=crop&w=1000&q=80",
-					Attributes: []domain.ProductAttribute{
-						{Name: "Size", Value: "72 inch (Seats 6)"},
-						{Name: "Finish", Value: "Natural Matte"},
-					},
-				},
-			},
-			CreatedAt: time.Now().Add(-15 * 24 * time.Hour),
-		},
-		{
-			ID: "prod_003",
-			Title: "Nordic Brass & Opal Arc Floor Lamp",
-			Slug: "nordic-brass-opal-arc-floor-lamp",
-			Description: "Hand-spun brushed brass arc with a handblown frosted opal glass globe and solid travertine pedestal base.",
-			Brand: "Lumiere Studio",
-			CategorySlug: "lighting",
-			Tags: []string{"lighting", "lamp", "brass", "scandinavian"},
-			BasePriceCents: 42000, // $420.00
-			Currency: "USD",
-			FeaturedImage: "https://images.unsplash.com/photo-1507473885765-e6ed057f782c?auto=format&fit=crop&w=1000&q=80",
-			Images: []string{
-				"https://images.unsplash.com/photo-1507473885765-e6ed057f782c?auto=format&fit=crop&w=1000&q=80",
-			},
-			AverageRating: 4.95,
-			ReviewCount: 118,
-			IsFeatured: true,
-			Variants: []domain.ProductVariant{
-				{
-					ID: "var_003_std",
-					SKU: "NORDIC-FLOOR-LAMP",
-					Title: "Brushed Brass / Opal",
-					PriceCents: 42000,
-					CompareAtPriceCents: 49000,
-					InStock: true,
-					ImageURL: "https://images.unsplash.com/photo-1507473885765-e6ed057f782c?auto=format&fit=crop&w=1000&q=80",
-					Attributes: []domain.ProductAttribute{
-						{Name: "Finish", Value: "Brushed Brass"},
-					},
-				},
-			},
-			CreatedAt: time.Now().Add(-10 * 24 * time.Hour),
-		},
-		{
-			ID: "prod_004",
-			Title: "Wabi-Sabi Stoneware Ceramic Vessel Set",
-			Slug: "wabi-sabi-stoneware-ceramic-vessel-set",
-			Description: "Trio of sculptural terracotta and grogged stoneware vessels finished in reactive matte glaze.",
-			Brand: "Terra Arte",
-			CategorySlug: "art-decor",
-			Tags: []string{"ceramics", "decor", "vase", "handmade"},
-			BasePriceCents: 18500, // $185.00
-			Currency: "USD",
-			FeaturedImage: "https://images.unsplash.com/photo-1612196808214-b8e1d6145a8c?auto=format&fit=crop&w=1000&q=80",
-			Images: []string{
-				"https://images.unsplash.com/photo-1612196808214-b8e1d6145a8c?auto=format&fit=crop&w=1000&q=80",
-			},
-			AverageRating: 4.7,
-			ReviewCount: 39,
-			IsFeatured: true,
-			Variants: []domain.ProductVariant{
-				{
-					ID: "var_004_set",
-					SKU: "CERAMIC-VASE-SET",
-					Title: "Set of 3 / Sand Dune",
-					PriceCents: 18500,
-					InStock: true,
-					ImageURL: "https://images.unsplash.com/photo-1612196808214-b8e1d6145a8c?auto=format&fit=crop&w=1000&q=80",
-					Attributes: []domain.ProductAttribute{
-						{Name: "Color", Value: "Sand Dune"},
-					},
-				},
-			},
-			CreatedAt: time.Now().Add(-5 * 24 * time.Hour),
-		},
-		{
-			ID: "prod_005",
-			Title: "Kanso Solid Walnut Ergonomic Desk",
-			Slug: "kanso-solid-walnut-ergonomic-desk",
-			Description: "Dual-motor motorized sit-to-stand desk with a 1.75 inch thick solid American walnut desktop and integrated wire management tray.",
-			Brand: "StyleHome Atelier",
-			CategorySlug: "workspace",
-			Tags: []string{"desk", "workspace", "walnut", "ergonomic"},
-			BasePriceCents: 98000, // $980.00
-			Currency: "USD",
-			FeaturedImage: "https://images.unsplash.com/photo-1518455027359-f3f8164ba6bd?auto=format&fit=crop&w=1000&q=80",
-			Images: []string{
-				"https://images.unsplash.com/photo-1518455027359-f3f8164ba6bd?auto=format&fit=crop&w=1000&q=80",
-			},
-			AverageRating: 4.9,
-			ReviewCount: 65,
-			IsFeatured: true,
-			Variants: []domain.ProductVariant{
-				{
-					ID: "var_005_wht",
-					SKU: "MINIMAL-DESK-WHT",
-					Title: "60x30 in / Walnut + White Frame",
-					PriceCents: 98000,
-					InStock: true,
-					ImageURL: "https://images.unsplash.com/photo-1518455027359-f3f8164ba6bd?auto=format&fit=crop&w=1000&q=80",
-					Attributes: []domain.ProductAttribute{
-						{Name: "Size", Value: "60 x 30 inches"},
-						{Name: "Frame Color", Value: "Matte White"},
-					},
-				},
-			},
-			CreatedAt: time.Now().Add(-20 * 24 * time.Hour),
-		},
-	}
-
-	for _, p := range prods {
-		s.products[p.ID] = p
-		s.slugMap[p.Slug] = p.ID
-	}
+func NewService(db *sql.DB) *Service {
+	return &Service{db: db}
 }
 
 func (s *Service) GetProductByID(ctx context.Context, id string) (*domain.Product, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	p, exists := s.products[id]
-	if !exists {
+	return s.getProductWhere(ctx, "p.id = $1", id)
+}
+
+func (s *Service) GetProductBySlug(ctx context.Context, slug string) (*domain.Product, error) {
+	return s.getProductWhere(ctx, "p.slug = $1", slug)
+}
+
+// GetVariantByID loads a single product variant together with its parent product ID and title.
+func (s *Service) GetVariantByID(ctx context.Context, variantID string) (*domain.ProductVariant, string, string, error) {
+	const query = `
+		SELECT
+			v.id, v.sku, v.title, v.price_cents, COALESCE(v.compare_at_price_cents, 0),
+			p.id, p.title,
+			COALESCE((
+				SELECT url FROM catalog_schema.product_images img
+				WHERE img.variant_id = v.id OR (img.product_id = p.id AND img.is_featured = TRUE)
+				ORDER BY (img.variant_id = v.id) DESC, img.sort_order ASC
+				LIMIT 1
+			), ''),
+			COALESCE((
+				SELECT SUM(sl.quantity - sl.reserved) > 0
+				FROM inventory_schema.stock_levels sl
+				WHERE sl.sku = v.sku
+			), FALSE)
+		FROM catalog_schema.product_variants v
+		JOIN catalog_schema.products p ON p.id = v.product_id
+		WHERE v.id = $1
+	`
+
+	var v domain.ProductVariant
+	var productID, productTitle string
+	err := s.db.QueryRowContext(ctx, query, variantID).Scan(
+		&v.ID, &v.SKU, &v.Title, &v.PriceCents, &v.CompareAtPriceCents,
+		&productID, &productTitle, &v.ImageURL, &v.InStock,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, "", "", ErrProductNotFound
+	}
+	if err != nil {
+		return nil, "", "", fmt.Errorf("query variant %s: %w", variantID, err)
+	}
+	return &v, productID, productTitle, nil
+}
+
+func (s *Service) ListCategories(ctx context.Context) ([]*domain.Category, error) {
+	const query = `
+		SELECT id, name, slug, COALESCE(description, ''), COALESCE(parent_id::text, ''), COALESCE(image_url, '')
+		FROM catalog_schema.categories
+		ORDER BY name ASC
+	`
+	rows, err := s.db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("list categories: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	categories := make([]*domain.Category, 0)
+	for rows.Next() {
+		c := &domain.Category{}
+		if err := rows.Scan(&c.ID, &c.Name, &c.Slug, &c.Description, &c.ParentID, &c.ImageURL); err != nil {
+			return nil, fmt.Errorf("scan category: %w", err)
+		}
+		categories = append(categories, c)
+	}
+	return categories, rows.Err()
+}
+
+func (s *Service) ListAllProducts(ctx context.Context) ([]*domain.Product, error) {
+	const query = `
+		SELECT
+			p.id, p.title, p.slug, p.description, p.brand, c.slug,
+			COALESCE(array_to_json(p.tags), '[]'::json)::text,
+			p.base_price_cents, p.currency, p.average_rating, p.review_count,
+			p.is_featured, p.created_at, p.updated_at
+		FROM catalog_schema.products p
+		JOIN catalog_schema.categories c ON c.id = p.category_id
+		ORDER BY p.created_at DESC
+	`
+	rows, err := s.db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("list products: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var products []*domain.Product
+	for rows.Next() {
+		p, err := scanProductRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		products = append(products, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	for _, p := range products {
+		if err := s.hydrateProduct(ctx, p); err != nil {
+			return nil, err
+		}
+	}
+	return products, nil
+}
+
+func (s *Service) getProductWhere(ctx context.Context, whereClause string, arg any) (*domain.Product, error) {
+	query := fmt.Sprintf(`
+		SELECT
+			p.id, p.title, p.slug, p.description, p.brand, c.slug,
+			COALESCE(array_to_json(p.tags), '[]'::json)::text,
+			p.base_price_cents, p.currency, p.average_rating, p.review_count,
+			p.is_featured, p.created_at, p.updated_at
+		FROM catalog_schema.products p
+		JOIN catalog_schema.categories c ON c.id = p.category_id
+		WHERE %s
+	`, whereClause)
+
+	rows, err := s.db.QueryContext(ctx, query, arg)
+	if err != nil {
+		return nil, fmt.Errorf("query product: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	if !rows.Next() {
 		return nil, ErrProductNotFound
+	}
+	p, err := scanProductRow(rows)
+	if err != nil {
+		return nil, err
+	}
+	_ = rows.Close()
+
+	if err := s.hydrateProduct(ctx, p); err != nil {
+		return nil, err
 	}
 	return p, nil
 }
 
-func (s *Service) GetProductBySlug(ctx context.Context, slug string) (*domain.Product, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	id, exists := s.slugMap[slug]
-	if !exists {
-		return nil, ErrProductNotFound
+func scanProductRow(rows *sql.Rows) (*domain.Product, error) {
+	p := &domain.Product{}
+	var tagsJSON string
+	if err := rows.Scan(
+		&p.ID, &p.Title, &p.Slug, &p.Description, &p.Brand, &p.CategorySlug,
+		&tagsJSON, &p.BasePriceCents, &p.Currency, &p.AverageRating, &p.ReviewCount,
+		&p.IsFeatured, &p.CreatedAt, &p.UpdatedAt,
+	); err != nil {
+		return nil, fmt.Errorf("scan product: %w", err)
 	}
-	return s.products[id], nil
+	_ = json.Unmarshal([]byte(tagsJSON), &p.Tags)
+	if p.Tags == nil {
+		p.Tags = []string{}
+	}
+	return p, nil
 }
 
-func (s *Service) ListCategories(ctx context.Context) []*domain.Category {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	var list []*domain.Category
-	for _, c := range s.categories {
-		list = append(list, c)
+func (s *Service) hydrateProduct(ctx context.Context, p *domain.Product) error {
+	// Images
+	imgRows, err := s.db.QueryContext(ctx, `
+		SELECT COALESCE(variant_id::text, ''), url, is_featured
+		FROM catalog_schema.product_images
+		WHERE product_id = $1
+		ORDER BY is_featured DESC, sort_order ASC
+	`, p.ID)
+	if err != nil {
+		return fmt.Errorf("load product images: %w", err)
 	}
-	return list
-}
+	variantImages := make(map[string]string)
+	p.Images = []string{}
+	for imgRows.Next() {
+		var variantID, url string
+		var featured bool
+		if err := imgRows.Scan(&variantID, &url, &featured); err != nil {
+			_ = imgRows.Close()
+			return err
+		}
+		p.Images = append(p.Images, url)
+		if featured && p.FeaturedImage == "" {
+			p.FeaturedImage = url
+		}
+		if variantID != "" {
+			if _, ok := variantImages[variantID]; !ok {
+				variantImages[variantID] = url
+			}
+		}
+	}
+	_ = imgRows.Close()
+	if p.FeaturedImage == "" && len(p.Images) > 0 {
+		p.FeaturedImage = p.Images[0]
+	}
 
-func (s *Service) ListAllProducts(ctx context.Context) []*domain.Product {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	var list []*domain.Product
-	for _, p := range s.products {
-		list = append(list, p)
+	// Variants + live inventory status
+	varRows, err := s.db.QueryContext(ctx, `
+		SELECT
+			v.id, v.sku, v.title, v.price_cents, COALESCE(v.compare_at_price_cents, 0),
+			COALESCE((
+				SELECT SUM(sl.quantity - sl.reserved) > 0
+				FROM inventory_schema.stock_levels sl
+				WHERE sl.sku = v.sku
+			), FALSE)
+		FROM catalog_schema.product_variants v
+		WHERE v.product_id = $1
+		ORDER BY v.price_cents ASC
+	`, p.ID)
+	if err != nil {
+		return fmt.Errorf("load product variants: %w", err)
 	}
-	return list
+	p.Variants = []domain.ProductVariant{}
+	for varRows.Next() {
+		var v domain.ProductVariant
+		if err := varRows.Scan(&v.ID, &v.SKU, &v.Title, &v.PriceCents, &v.CompareAtPriceCents, &v.InStock); err != nil {
+			_ = varRows.Close()
+			return err
+		}
+		if img, ok := variantImages[v.ID]; ok {
+			v.ImageURL = img
+		} else {
+			v.ImageURL = p.FeaturedImage
+		}
+		v.Attributes = []domain.ProductAttribute{}
+		p.Variants = append(p.Variants, v)
+	}
+	_ = varRows.Close()
+
+	// Variant attributes
+	for i := range p.Variants {
+		attrRows, err := s.db.QueryContext(ctx, `
+			SELECT name, value
+			FROM catalog_schema.variant_attributes
+			WHERE variant_id = $1
+			ORDER BY name ASC
+		`, p.Variants[i].ID)
+		if err != nil {
+			return fmt.Errorf("load variant attributes: %w", err)
+		}
+		for attrRows.Next() {
+			var a domain.ProductAttribute
+			if err := attrRows.Scan(&a.Name, &a.Value); err != nil {
+				_ = attrRows.Close()
+				return err
+			}
+			p.Variants[i].Attributes = append(p.Variants[i].Attributes, a)
+		}
+		_ = attrRows.Close()
+	}
+
+	return nil
 }

@@ -1,31 +1,21 @@
+// Package middleware provides composable net/http middleware for logging, recovery, CORS, Redis rate limiting, and JWT auth.
 package middleware
-
-/**
- * ============================================================================
- * PACKAGE: internal/pkg/middleware
- * TECHNOLOGY: Go Standard Library (net/http, context, time, crypto/subtle)
- * PURPOSE: Composable, Zero-Framework HTTP Middleware Pipeline
- * 
- * WHY STANDARD LIBRARY (net/http) WITHOUT FRAMEWORKS?
- * 1. Zero Dependency Churn: Standard net/http has been stable for over a decade with
- *    zero breaking changes, guaranteeing long-term enterprise maintainability.
- * 2. Maximum Concurrency: Each incoming connection is serviced by Go's lightweight
- *    goroutines (~2KB stack) without external routing overhead.
- * 3. Composable Middleware Chaining: Leveraging idiomatic `func(http.Handler) http.Handler`
- *    allows strict separation of concerns (Auth, CORS, Metrics, Recovery, Tracing).
- * ============================================================================
- */
 
 import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/redis/go-redis/v9"
 )
 
 type contextKey string
@@ -35,6 +25,12 @@ const (
 	UserRoleKey  contextKey = "ctx_user_role"
 	RequestIDKey contextKey = "ctx_request_id"
 )
+
+// AuthClaims defines the JWT claims verified by AuthContextExtract.
+type AuthClaims struct {
+	Role string `json:"role"`
+	jwt.RegisteredClaims
+}
 
 // Middleware is an idiomatic function type for net/http handler chaining.
 type Middleware func(http.Handler) http.Handler
@@ -73,7 +69,7 @@ func Logger() Middleware {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
 			wrapped := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-			
+
 			next.ServeHTTP(wrapped, r)
 
 			duration := time.Since(start)
@@ -92,7 +88,7 @@ func Recovery() Middleware {
 				if err := recover(); err != nil {
 					reqID, _ := r.Context().Value(RequestIDKey).(string)
 					log.Printf("[PANIC RECOVERED] req_id=%s error=%v", reqID, err)
-					
+
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(http.StatusInternalServerError)
 					_ = json.NewEncoder(w).Encode(map[string]string{
@@ -106,7 +102,7 @@ func Recovery() Middleware {
 	}
 }
 
-// CORS provides hardened Cross-Origin Resource Sharing control for the React SPA.
+// CORS provides Cross-Origin Resource Sharing headers for browser clients.
 func CORS(allowedOrigins []string) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -122,7 +118,7 @@ func CORS(allowedOrigins []string) Middleware {
 				if allowed {
 					w.Header().Set("Access-Control-Allow-Origin", origin)
 					w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-					w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-ID, Idempotency-Key")
+					w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-ID, X-Session-ID, Idempotency-Key")
 					w.Header().Set("Access-Control-Allow-Credentials", "true")
 					w.Header().Set("Access-Control-Max-Age", "86400")
 				}
@@ -138,52 +134,42 @@ func CORS(allowedOrigins []string) Middleware {
 	}
 }
 
-// RateLimiter implements an in-memory token bucket rate limiter per client IP.
-// In production, this can seamlessly delegate to a Redis Token Bucket script.
-func RateLimiter(requestsPerMinute int) Middleware {
-	type clientBucket struct {
-		tokens     int
-		lastRefill time.Time
-	}
-
-	var mu sync.Mutex
-	clients := make(map[string]*clientBucket)
-
+// RateLimiter enforces per-IP request quotas using Redis fixed-window counters.
+func RateLimiter(rdb redis.Cmdable, requestsPerMinute int) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			ip := strings.Split(r.RemoteAddr, ":")[0]
-			now := time.Now()
-
-			mu.Lock()
-			bucket, exists := clients[ip]
-			if !exists {
-				bucket = &clientBucket{tokens: requestsPerMinute, lastRefill: now}
-				clients[ip] = bucket
-			}
-
-			// Refill tokens based on elapsed minutes
-			elapsed := now.Sub(bucket.lastRefill)
-			if elapsed >= time.Minute {
-				bucket.tokens = requestsPerMinute
-				bucket.lastRefill = now
-			}
-
-			if bucket.tokens <= 0 {
-				mu.Unlock()
-				w.Header().Set("Retry-After", "60")
-				http.Error(w, `{"error":"Too many requests. Please try again later."}`, http.StatusTooManyRequests)
+			if rdb == nil || requestsPerMinute <= 0 {
+				next.ServeHTTP(w, r)
 				return
 			}
 
-			bucket.tokens--
-			mu.Unlock()
+			ip, _, err := net.SplitHostPort(r.RemoteAddr)
+			if err != nil {
+				ip = r.RemoteAddr
+			}
+
+			bucket := time.Now().UTC().Truncate(time.Minute).Unix()
+			key := fmt.Sprintf("ratelimit:%s:%d", ip, bucket)
+
+			count, err := rdb.Incr(r.Context(), key).Result()
+			if err == nil {
+				if count == 1 {
+					_ = rdb.Expire(r.Context(), key, time.Minute).Err()
+				}
+				if int(count) > requestsPerMinute {
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("Retry-After", "60")
+					w.WriteHeader(http.StatusTooManyRequests)
+					_, _ = w.Write([]byte(`{"error":"Too many requests. Please try again later."}`))
+					return
+				}
+			}
 
 			next.ServeHTTP(w, r)
 		})
 	}
 }
 
-// statusRecorder is a helper wrapper to capture HTTP status codes.
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
@@ -194,25 +180,63 @@ func (r *statusRecorder) WriteHeader(status int) {
 	r.ResponseWriter.WriteHeader(status)
 }
 
-// AuthContextExtract extracts User ID and Role from Mock/Bearer JWT tokens and injects into Context.
-func AuthContextExtract() Middleware {
+// IssueToken signs an HS256 JWT containing the user's subject ID and role.
+func IssueToken(secret, userID, role string, ttl time.Duration) (string, error) {
+	if secret == "" {
+		return "", errors.New("jwt secret is empty")
+	}
+	now := time.Now().UTC()
+	claims := AuthClaims{
+		Role: role,
+		RegisteredClaims: jwt.RegisteredClaims{
+			Subject:   userID,
+			IssuedAt:  jwt.NewNumericDate(now),
+			ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
+		},
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	return token.SignedString([]byte(secret))
+}
+
+// AuthContextExtract validates HS256 Bearer JWTs using jwtSecret and injects UserID and Role into context.
+// Requests without an Authorization header proceed as anonymous guests; invalid tokens receive 401.
+func AuthContextExtract(jwtSecret string) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			authHeader := r.Header.Get("Authorization")
-			if strings.HasPrefix(authHeader, "Bearer ") {
-				token := strings.TrimPrefix(authHeader, "Bearer ")
-				// In production: verify RS256 signature using jwt.ParseWithClaims
-				// For demonstration & local tests, parse payload:
-				parts := strings.Split(token, ".")
-				if len(parts) >= 2 {
-					// Simulated authenticated user context
-					ctx := context.WithValue(r.Context(), UserIDKey, "usr_1001")
-					ctx = context.WithValue(ctx, UserRoleKey, "CUSTOMER")
-					next.ServeHTTP(w, r.WithContext(ctx))
-					return
-				}
+			if authHeader == "" {
+				next.ServeHTTP(w, r)
+				return
 			}
-			next.ServeHTTP(w, r)
+			if !strings.HasPrefix(authHeader, "Bearer ") {
+				http.Error(w, `{"error":"invalid authorization header"}`, http.StatusUnauthorized)
+				return
+			}
+			if jwtSecret == "" {
+				http.Error(w, `{"error":"JWT verification is not configured"}`, http.StatusUnauthorized)
+				return
+			}
+
+			tokenStr := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+			claims := &AuthClaims{}
+			parsed, err := jwt.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (any, error) {
+				if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+					return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
+				}
+				return []byte(jwtSecret), nil
+			}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
+			if err != nil || !parsed.Valid || claims.Subject == "" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"invalid or expired bearer token"}`))
+				return
+			}
+
+			ctx := context.WithValue(r.Context(), UserIDKey, claims.Subject)
+			if claims.Role != "" {
+				ctx = context.WithValue(ctx, UserRoleKey, claims.Role)
+			}
+			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
 }

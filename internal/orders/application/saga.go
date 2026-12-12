@@ -1,26 +1,14 @@
+// Package application coordinates multi-step checkout across inventory, payment, PostgreSQL orders, and outbox.
 package application
-
-/**
- * ============================================================================
- * ORCHESTRATION: Order Placement Saga (Distributed Transaction Manager)
- * BOUNDED CONTEXT: Orders
- * PATTERN: Saga Pattern with Compensating Transactions
- * 
- * WHY SAGA OVER 2-PHASE COMMIT (2PC)?
- * In a high-scale microservice architecture, 2PC blocks database resources and creates
- * severe latency bottlenecks. The Saga pattern executes a series of local transactions
- * across Inventory, Payment, and Order services with compensating rollbacks if any step fails.
- * ============================================================================
- */
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
 	inventoryService "github.com/stylehome/eshop/internal/inventory/service"
 	ordersDomain "github.com/stylehome/eshop/internal/orders/domain"
 	paymentDomain "github.com/stylehome/eshop/internal/payment/domain"
@@ -45,32 +33,30 @@ type PlaceOrderCommand struct {
 }
 
 type OrderSagaOrchestrator struct {
+	db           *sql.DB
 	inventorySvc *inventoryService.Service
 	paymentSvc   *paymentService.Service
-	outboxWorker *outbox.Worker
 }
 
 func NewOrderSagaOrchestrator(
+	db *sql.DB,
 	inv *inventoryService.Service,
 	pay *paymentService.Service,
-	ob *outbox.Worker,
 ) *OrderSagaOrchestrator {
 	return &OrderSagaOrchestrator{
+		db:           db,
 		inventorySvc: inv,
 		paymentSvc:   pay,
-		outboxWorker: ob,
 	}
 }
 
-// Execute handles the step-by-step distributed transaction
+// Execute runs inventory reservation, payment authorization, atomic order+outbox persistence, and stock commit.
 func (s *OrderSagaOrchestrator) Execute(ctx context.Context, cmd PlaceOrderCommand) (*ordersDomain.Order, error) {
-	bytes := make([]byte, 6)
-	_, _ = rand.Read(bytes)
-	orderID := "ord_" + hex.EncodeToString(bytes)
-	orderNumber := fmt.Sprintf("SH-%d-%s", time.Now().Unix()%100000, hex.EncodeToString(bytes[:2]))
+	orderID := uuid.NewString()
+	orderNumber := fmt.Sprintf("SH-%d-%s", time.Now().Unix()%100000, orderID[:4])
 
-	// STEP 1: Inventory Reservation (Synchronous gRPC)
-	var reserveItems []inventoryService.ReserveItemRequest
+	// Step 1: Reserve inventory in PostgreSQL
+	reserveItems := make([]inventoryService.ReserveItemRequest, 0, len(cmd.Items))
 	for _, it := range cmd.Items {
 		reserveItems = append(reserveItems, inventoryService.ReserveItemRequest{
 			SKU:      it.SKU,
@@ -86,7 +72,7 @@ func (s *OrderSagaOrchestrator) Execute(ctx context.Context, cmd PlaceOrderComma
 		return nil, fmt.Errorf("inventory out of stock: %s", resResult.Error)
 	}
 
-	// STEP 2: Payment Authorization (Synchronous gRPC with Idempotency)
+	// Step 2: Authorize payment with Redis idempotency and PostgreSQL ledger
 	authResp, err := s.paymentSvc.Authorize(ctx, paymentService.AuthRequest{
 		OrderID:        orderID,
 		UserID:         cmd.UserID,
@@ -95,9 +81,7 @@ func (s *OrderSagaOrchestrator) Execute(ctx context.Context, cmd PlaceOrderComma
 		PaymentToken:   cmd.PaymentToken,
 		IdempotencyKey: cmd.IdempotencyKey,
 	})
-
 	if err != nil || !authResp.Success {
-		// COMPENSATING ACTION: Release held inventory reservation
 		_ = s.inventorySvc.ReleaseReservation(ctx, resResult.ReservationID)
 		if err != nil {
 			return nil, fmt.Errorf("payment gateway error: %w", err)
@@ -105,8 +89,8 @@ func (s *OrderSagaOrchestrator) Execute(ctx context.Context, cmd PlaceOrderComma
 		return nil, fmt.Errorf("payment authorization failed: %s", authResp.FailureReason)
 	}
 
-	// STEP 3: Order Persistence (Local PostgreSQL Transaction)
-	now := time.Now()
+	// Step 3: Atomically persist order, order items, and OrderPlaced outbox event in PostgreSQL
+	now := time.Now().UTC()
 	order := &ordersDomain.Order{
 		ID:              orderID,
 		OrderNumber:     orderNumber,
@@ -129,12 +113,75 @@ func (s *OrderSagaOrchestrator) Execute(ctx context.Context, cmd PlaceOrderComma
 		UpdatedAt:       now,
 	}
 
-	// STEP 4: Commit Inventory Reservation (Saga Confirmation)
-	_ = s.inventorySvc.CommitReservation(ctx, resResult.ReservationID)
+	if err := s.persistOrderWithOutbox(ctx, order); err != nil {
+		_ = s.inventorySvc.ReleaseReservation(ctx, resResult.ReservationID)
+		return nil, fmt.Errorf("persist order: %w", err)
+	}
 
-	// STEP 5: Stage Domain Event to Transactional Outbox (Atomically with Order)
-	var eventItems []events.OrderItemData
-	for _, it := range cmd.Items {
+	// Step 4: Commit inventory reservation
+	if err := s.inventorySvc.CommitReservation(ctx, resResult.ReservationID); err != nil {
+		return nil, fmt.Errorf("commit inventory reservation: %w", err)
+	}
+
+	return order, nil
+}
+
+func (s *OrderSagaOrchestrator) persistOrderWithOutbox(ctx context.Context, order *ordersDomain.Order) error {
+	shippingJSON, err := json.Marshal(order.ShippingAddress)
+	if err != nil {
+		return err
+	}
+	billingJSON, err := json.Marshal(order.BillingAddress)
+	if err != nil {
+		return err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO order_schema.orders (
+			id, order_number, user_id, status,
+			subtotal_cents, discount_cents, shipping_cents, tax_cents, grand_total_cents,
+			currency, shipping_address, billing_address, payment_method,
+			reservation_id, transaction_id, idempotency_key, created_at, updated_at
+		) VALUES (
+			$1, $2, $3, $4,
+			$5, $6, $7, $8, $9,
+			$10, $11::jsonb, $12::jsonb, $13,
+			$14, $15, $16, $17, $18
+		)
+	`,
+		order.ID, order.OrderNumber, order.UserID, order.Status,
+		order.SubtotalCents, order.DiscountCents, order.ShippingCents, order.TaxCents, order.GrandTotalCents,
+		order.Currency, string(shippingJSON), string(billingJSON), order.PaymentMethod,
+		order.ReservationID, order.TransactionID, order.IdempotencyKey, order.CreatedAt, order.UpdatedAt,
+	)
+	if err != nil {
+		return err
+	}
+
+	eventItems := make([]events.OrderItemData, 0, len(order.Items))
+	for i := range order.Items {
+		if order.Items[i].ID == "" {
+			order.Items[i].ID = uuid.NewString()
+		}
+		it := order.Items[i]
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO order_schema.order_items (
+				id, order_id, product_id, variant_id, sku, title, variant_title,
+				unit_price_cents, total_price_cents, quantity, image_url
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+		`,
+			it.ID, order.ID, it.ProductID, it.VariantID, it.SKU, it.ProductTitle, it.VariantTitle,
+			it.UnitPriceCents, it.TotalPriceCents, it.Quantity, it.ImageURL,
+		)
+		if err != nil {
+			return err
+		}
 		eventItems = append(eventItems, events.OrderItemData{
 			SKU:            it.SKU,
 			ProductID:      it.ProductID,
@@ -143,32 +190,34 @@ func (s *OrderSagaOrchestrator) Execute(ctx context.Context, cmd PlaceOrderComma
 		})
 	}
 
-	eventPayload, _ := json.Marshal(events.OrderPlacedEvent{
+	eventPayload, err := json.Marshal(events.OrderPlacedEvent{
 		BaseEvent: events.BaseEvent{
-			EventID:       "evt_" + hex.EncodeToString(bytes),
+			EventID:       uuid.NewString(),
 			EventType:     events.TypeOrderPlaced,
-			AggregateID:   orderID,
+			AggregateID:   order.ID,
 			AggregateType: "ORDER",
-			Timestamp:     now,
+			Timestamp:     order.CreatedAt,
 			Version:       1,
 		},
-		OrderID:         orderID,
-		OrderNumber:     orderNumber,
-		UserID:          cmd.UserID,
-		GrandTotalCents: cmd.GrandTotalCents,
-		Currency:        "USD",
+		OrderID:         order.ID,
+		OrderNumber:     order.OrderNumber,
+		UserID:          order.UserID,
+		GrandTotalCents: order.GrandTotalCents,
+		Currency:        order.Currency,
 		Items:           eventItems,
 	})
+	if err != nil {
+		return err
+	}
 
-	s.outboxWorker.StageEvent(outbox.OutboxRecord{
-		ID:            "ob_" + hex.EncodeToString(bytes),
+	if err := outbox.StageTx(ctx, tx, "order_schema.outbox_events", outbox.OutboxRecord{
 		AggregateType: "ORDER",
-		AggregateID:   orderID,
+		AggregateID:   order.ID,
 		EventType:     events.TypeOrderPlaced,
 		Payload:       eventPayload,
-		Published:     false,
-		CreatedAt:     now,
-	})
+	}); err != nil {
+		return err
+	}
 
-	return order, nil
+	return tx.Commit()
 }

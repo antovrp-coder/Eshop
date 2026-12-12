@@ -1,17 +1,5 @@
+// Package domain defines order entities and valid status transitions.
 package domain
-
-/**
- * ============================================================================
- * DOMAIN: ORDERS AGGREGATE ROOT & STATE MACHINE
- * BOUNDED CONTEXT: Orders
- * PATTERN: DDD Aggregate Root & State Transitions
- * 
- * VALID STATE TRANSITIONS:
- * PENDING_PAYMENT -> PAYMENT_CONFIRMED -> PROCESSING -> SHIPPED -> DELIVERED
- *                 -> CANCELLED
- * PAYMENT_CONFIRMED -> REFUNDED
- * ============================================================================
- */
 
 import (
 	"errors"
@@ -47,16 +35,16 @@ type Address struct {
 }
 
 type OrderLineItem struct {
-	ID             string `json:"id"`
-	ProductID      string `json:"product_id"`
-	VariantID      string `json:"variant_id"`
-	SKU            string `json:"sku"`
-	ProductTitle   string `json:"product_title"`
-	VariantTitle   string `json:"variant_title,omitempty"`
-	UnitPriceCents int64  `json:"unit_price_cents"`
-	TotalPriceCents int64 `json:"total_price_cents"`
-	Quantity       int    `json:"quantity"`
-	ImageURL       string `json:"image_url"`
+	ID              string `json:"id"`
+	ProductID       string `json:"product_id"`
+	VariantID       string `json:"variant_id"`
+	SKU             string `json:"sku"`
+	ProductTitle    string `json:"product_title"`
+	VariantTitle    string `json:"variant_title,omitempty"`
+	UnitPriceCents  int64  `json:"unit_price_cents"`
+	TotalPriceCents int64  `json:"total_price_cents"`
+	Quantity        int    `json:"quantity"`
+	ImageURL        string `json:"image_url"`
 }
 
 type Order struct {

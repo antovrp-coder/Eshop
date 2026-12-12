@@ -1,22 +1,5 @@
+// Package concurrency provides a bounded worker pool and generic fan-out/fan-in helper.
 package concurrency
-
-/**
- * ============================================================================
- * PACKAGE: internal/pkg/concurrency
- * TECHNOLOGY: Go Concurrency Primitives (Goroutines, Channels, sync.WaitGroup, Context)
- * PATTERN: Bounded Worker Pool & Fan-Out / Fan-In
- * 
- * WHY CONCURRENCY CONTROL IS CRITICAL IN E-COMMERCE:
- * 1. Backpressure & Resource Protection: Unbounded goroutine creation under high traffic
- *    (e.g., 50k simultaneous orders) can exhaust memory and file descriptors.
- *    A Bounded Worker Pool limits concurrent execution to a safe threshold (e.g., N CPU cores * 4).
- * 2. Non-Blocking Execution: Asynchronous domain tasks (sending confirmation emails,
- *    updating search indexes, publishing Kafka events) run concurrently without blocking
- *    the user's checkout response.
- * 3. Graceful Shutdown: Worker pools monitor context cancellation and drain in-flight jobs
- *    before terminating during container deployments.
- * ============================================================================
- */
 
 import (
 	"context"
@@ -27,8 +10,8 @@ import (
 )
 
 var (
-	ErrPoolClosed   = errors.New("worker pool is closed")
-	ErrJobTimeout   = errors.New("job execution exceeded context deadline")
+	ErrPoolClosed = errors.New("worker pool is closed")
+	ErrJobTimeout = errors.New("job execution exceeded context deadline")
 )
 
 // Job represents a unit of work executed by the pool

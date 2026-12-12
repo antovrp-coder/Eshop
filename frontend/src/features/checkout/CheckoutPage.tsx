@@ -14,18 +14,16 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({ cart, onOrderSuccess
   const [errorMsg, setErrorMsg] = useState('');
   const [completedOrder, setCompletedOrder] = useState<any>(null);
 
-  // Address State
   const [formData, setFormData] = useState({
-    fullName: 'Jane Doe',
-    email: 'jane.doe@stylehome.interior',
-    streetLine1: '742 Evergreen Terrace',
-    city: 'Springfield',
-    stateProvince: 'OR',
-    postalCode: '97477',
+    fullName: '',
+    email: '',
+    phoneNumber: '',
+    streetLine1: '',
+    city: '',
+    stateProvince: '',
+    postalCode: '',
     countryCode: 'US',
-    cardNumber: '4242 •••• •••• 4242',
-    expDate: '12/28',
-    cvv: '982',
+    paymentToken: '',
   });
 
   if (!cart || cart.items.length === 0) {
@@ -79,7 +77,23 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({ cart, onOrderSuccess
     setErrorMsg('');
 
     try {
-      const res = await api.placeOrder();
+      const idempotencyKey = typeof crypto !== 'undefined' && 'randomUUID' in crypto
+        ? crypto.randomUUID()
+        : `idemp_${Date.now()}`;
+      const res = await api.placeOrder({
+        shippingAddress: {
+          fullName: formData.fullName,
+          streetLine1: formData.streetLine1,
+          city: formData.city,
+          stateProvince: formData.stateProvince,
+          postalCode: formData.postalCode,
+          countryCode: formData.countryCode,
+          phoneNumber: formData.phoneNumber,
+        },
+        paymentMethod: 'CREDIT_CARD',
+        paymentToken: formData.paymentToken.trim(),
+        idempotencyKey,
+      });
       if (!res.success) {
         setErrorMsg(res.errorMessage || 'Failed to place order.');
       } else {
@@ -141,6 +155,28 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({ cart, onOrderSuccess
                 />
               </div>
               <div>
+                <label style={{ display: 'block', fontSize: '0.8rem', color: 'var(--text-muted)', marginBottom: '0.3rem' }}>State / Province</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="OR"
+                  value={formData.stateProvince}
+                  onChange={(e) => setFormData({ ...formData, stateProvince: e.target.value })}
+                  style={{ width: '100%', padding: '0.65rem', background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-md)' }}
+                />
+              </div>
+              <div>
+                <label style={{ display: 'block', fontSize: '0.8rem', color: 'var(--text-muted)', marginBottom: '0.3rem' }}>Phone Number</label>
+                <input
+                  type="tel"
+                  required
+                  placeholder="+1 555 0100"
+                  value={formData.phoneNumber}
+                  onChange={(e) => setFormData({ ...formData, phoneNumber: e.target.value })}
+                  style={{ width: '100%', padding: '0.65rem', background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-md)' }}
+                />
+              </div>
+              <div>
                 <label style={{ display: 'block', fontSize: '0.8rem', color: 'var(--text-muted)', marginBottom: '0.3rem' }}>Postal Code</label>
                 <input
                   type="text"
@@ -150,51 +186,44 @@ export const CheckoutPage: React.FC<CheckoutPageProps> = ({ cart, onOrderSuccess
                   style={{ width: '100%', padding: '0.65rem', background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-md)' }}
                 />
               </div>
+              <div>
+                <label style={{ display: 'block', fontSize: '0.8rem', color: 'var(--text-muted)', marginBottom: '0.3rem' }}>Country Code</label>
+                <input
+                  type="text"
+                  required
+                  maxLength={2}
+                  placeholder="US"
+                  value={formData.countryCode}
+                  onChange={(e) => setFormData({ ...formData, countryCode: e.target.value.toUpperCase() })}
+                  style={{ width: '100%', padding: '0.65rem', background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-md)' }}
+                />
+              </div>
             </div>
           </div>
 
           {/* Payment Method */}
           <div style={{ background: 'var(--bg-surface)', padding: '1.75rem', borderRadius: 'var(--radius-lg)', border: '1px solid var(--border-subtle)' }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '1.25rem' }}>
-              <h3 style={{ fontSize: '1.1rem', fontWeight: 600 }}>2. Payment Details</h3>
+              <h3 style={{ fontSize: '1.1rem', fontWeight: 600 }}>2. Payment Token</h3>
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', color: 'var(--accent-emerald)', fontSize: '0.8rem' }}>
-                <Lock size={14} /> 256-bit Encrypted
+                <Lock size={14} /> Tokenized Checkout
               </div>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
-              <div style={{ gridColumn: 'span 2' }}>
-                <label style={{ display: 'block', fontSize: '0.8rem', color: 'var(--text-muted)', marginBottom: '0.3rem' }}>Card Number</label>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: '1rem' }}>
+              <div>
+                <label style={{ display: 'block', fontSize: '0.8rem', color: 'var(--text-muted)', marginBottom: '0.3rem' }}>Payment Gateway Token</label>
                 <div style={{ position: 'relative' }}>
                   <input
                     type="text"
                     required
-                    value={formData.cardNumber}
-                    onChange={(e) => setFormData({ ...formData, cardNumber: e.target.value })}
+                    placeholder="tok_..."
+                    value={formData.paymentToken}
+                    onChange={(e) => setFormData({ ...formData, paymentToken: e.target.value })}
                     style={{ width: '100%', padding: '0.65rem 2.5rem 0.65rem 0.65rem', background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-md)' }}
                   />
                   <CreditCard size={18} style={{ position: 'absolute', right: '0.75rem', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
                 </div>
-              </div>
-              <div>
-                <label style={{ display: 'block', fontSize: '0.8rem', color: 'var(--text-muted)', marginBottom: '0.3rem' }}>Expiration</label>
-                <input
-                  type="text"
-                  required
-                  value={formData.expDate}
-                  onChange={(e) => setFormData({ ...formData, expDate: e.target.value })}
-                  style={{ width: '100%', padding: '0.65rem', background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-md)' }}
-                />
-              </div>
-              <div>
-                <label style={{ display: 'block', fontSize: '0.8rem', color: 'var(--text-muted)', marginBottom: '0.3rem' }}>CVV / CVC</label>
-                <input
-                  type="password"
-                  required
-                  value={formData.cvv}
-                  onChange={(e) => setFormData({ ...formData, cvv: e.target.value })}
-                  style={{ width: '100%', padding: '0.65rem', background: 'var(--bg-surface-elevated)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-md)' }}
-                />
               </div>
             </div>
           </div>

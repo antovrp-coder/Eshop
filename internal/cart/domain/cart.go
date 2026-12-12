@@ -1,17 +1,11 @@
+// Package domain defines shopping cart entities and pricing rules.
 package domain
-
-/**
- * ============================================================================
- * DOMAIN: SHOPPING CART & PROMOTIONS
- * BOUNDED CONTEXT: Cart
- * PATTERN: DDD Aggregate Root
- * ============================================================================
- */
 
 import "time"
 
 type CartItem struct {
 	ID             string    `json:"id"`
+	ProductID      string    `json:"product_id"`
 	VariantID      string    `json:"variant_id"`
 	SKU            string    `json:"sku"`
 	ProductTitle   string    `json:"product_title"`
@@ -34,16 +28,16 @@ type AppliedCoupon struct {
 }
 
 type Cart struct {
-	ID             string        `json:"id"`
-	UserID         string        `json:"user_id,omitempty"` // Empty for anonymous guest session carts
-	Items          []*CartItem   `json:"items"`
-	Coupon         *AppliedCoupon `json:"coupon,omitempty"`
-	SubtotalCents  int64         `json:"subtotal_cents"`
-	DiscountCents  int64         `json:"discount_cents"`
-	TaxCents       int64         `json:"tax_cents"`
-	ShippingCents  int64         `json:"shipping_cents"`
-	GrandTotalCents int64        `json:"grand_total_cents"`
-	UpdatedAt      time.Time     `json:"updated_at"`
+	ID              string         `json:"id"`
+	UserID          string         `json:"user_id,omitempty"` // Empty for anonymous guest session carts
+	Items           []*CartItem    `json:"items"`
+	Coupon          *AppliedCoupon `json:"coupon,omitempty"`
+	SubtotalCents   int64          `json:"subtotal_cents"`
+	DiscountCents   int64          `json:"discount_cents"`
+	TaxCents        int64          `json:"tax_cents"`
+	ShippingCents   int64          `json:"shipping_cents"`
+	GrandTotalCents int64          `json:"grand_total_cents"`
+	UpdatedAt       time.Time      `json:"updated_at"`
 }
 
 func (c *Cart) Recalculate() {

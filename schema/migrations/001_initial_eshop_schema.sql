@@ -86,6 +86,7 @@ CREATE TABLE IF NOT EXISTS catalog_schema.products (
     review_count INT DEFAULT 0,
     seo_title VARCHAR(255),
     seo_description TEXT,
+    tags TEXT[] NOT NULL DEFAULT '{}',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -212,6 +213,7 @@ CREATE TABLE IF NOT EXISTS order_schema.orders (
     billing_address JSONB NOT NULL,
     payment_method VARCHAR(50) NOT NULL,
     reservation_id UUID,
+    transaction_id UUID,
     tracking_number VARCHAR(100),
     carrier VARCHAR(100),
     idempotency_key VARCHAR(255) UNIQUE,

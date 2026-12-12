@@ -1,30 +1,16 @@
+// Package outbox polls PostgreSQL transactional outbox tables and publishes events to Kafka.
 package outbox
-
-/**
- * ============================================================================
- * PACKAGE: internal/pkg/outbox
- * PATTERN: Transactional Outbox Pattern
- * TECHNOLOGY: PostgreSQL + Kafka CDC / Polling Publisher
- * 
- * WHY THE TRANSACTIONAL OUTBOX PATTERN?
- * Problem: If an order service saves an order to PostgreSQL and then attempts
- * to send a message to Kafka, network failure or service crash can cause dual-write
- * inconsistency (DB committed, but Kafka event lost).
- * 
- * Solution: The domain event is inserted into PostgreSQL `outbox_events` table
- * within the EXACT SAME ACID transaction as the order. This background publisher
- * (or Debezium CDC) reads unpublished events, dispatches them to Kafka, and marks
- * them as `published = TRUE`.
- * ============================================================================
- */
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"log"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stylehome/eshop/internal/pkg/concurrency"
 	"github.com/stylehome/eshop/internal/pkg/events"
 )
@@ -43,74 +29,53 @@ type EventPublisher interface {
 	Publish(ctx context.Context, topic string, key string, payload []byte) error
 }
 
-type MemoryEventPublisher struct {
-	mu     sync.Mutex
-	Events []OutboxRecord
-}
-
-func NewMemoryPublisher() *MemoryEventPublisher {
-	return &MemoryEventPublisher{
-		Events: make([]OutboxRecord, 0),
+// StageTx inserts an outbox record inside an existing PostgreSQL transaction.
+func StageTx(ctx context.Context, tx *sql.Tx, table string, rec OutboxRecord) error {
+	if rec.ID == "" {
+		rec.ID = uuid.NewString()
 	}
-}
-
-func (m *MemoryEventPublisher) Publish(ctx context.Context, topic string, key string, payload []byte) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	log.Printf("[KAFKA DISPATCH] topic=%s key=%s bytes=%d", topic, key, len(payload))
-	return nil
+	query := fmt.Sprintf(`
+		INSERT INTO %s (id, aggregate_type, aggregate_id, event_type, payload, published)
+		VALUES ($1, $2, $3, $4, $5::jsonb, FALSE)
+	`, table)
+	_, err := tx.ExecContext(ctx, query, rec.ID, rec.AggregateType, rec.AggregateID, rec.EventType, string(rec.Payload))
+	return err
 }
 
 type Worker struct {
+	db        *sql.DB
 	publisher EventPublisher
-	records   []OutboxRecord
 	pool      *concurrency.Pool
-	mu        sync.Mutex
 	stopChan  chan struct{}
+	stopOnce  sync.Once
 }
 
-func NewWorker(pub EventPublisher) *Worker {
+func NewWorker(db *sql.DB, pub EventPublisher) *Worker {
 	return &Worker{
+		db:        db,
 		publisher: pub,
-		records:   make([]OutboxRecord, 0),
 		stopChan:  make(chan struct{}),
 	}
 }
 
-// StageEvent stores the outbox event in the transactional queue
-func (w *Worker) StageEvent(rec OutboxRecord) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.records = append(w.records, rec)
-}
-
-/**
- * ============================================================================
- * CONCURRENCY PATTERN: Asynchronous Outbox Worker Pool
- * 
- * WHY A CONCURRENT DISPATCHER POOL?
- * Publishing events to Kafka brokers over the network involves socket I/O latency.
- * Running event dispatchers concurrently over a bounded pool of 10 workers ensures
- * high-throughput order event streaming (e.g. 5,000 events/sec) without stalling the poller loop.
- * ============================================================================
- */
+// Start polls unpublished rows from order_schema.outbox_events and payment_schema.outbox_events.
 func (w *Worker) Start(ctx context.Context) {
 	w.pool = concurrency.NewPool(ctx, 10, 1000)
-	ticker := time.NewTicker(200 * time.Millisecond)
+	ticker := time.NewTicker(500 * time.Millisecond)
 
 	go func() {
+		defer ticker.Stop()
 		for {
 			select {
 			case <-ticker.C:
-				w.flush(ctx)
+				w.flushTable(ctx, "order_schema.outbox_events", events.TopicOrderEvents)
+				w.flushTable(ctx, "payment_schema.outbox_events", events.TopicPaymentEvents)
 			case <-w.stopChan:
-				ticker.Stop()
 				if w.pool != nil {
 					w.pool.Stop()
 				}
 				return
 			case <-ctx.Done():
-				ticker.Stop()
 				if w.pool != nil {
 					w.pool.Stop()
 				}
@@ -120,32 +85,60 @@ func (w *Worker) Start(ctx context.Context) {
 	}()
 }
 
+// Stop halts the polling loop and drains active workers.
 func (w *Worker) Stop() {
-	close(w.stopChan)
+	w.stopOnce.Do(func() {
+		close(w.stopChan)
+	})
 }
 
-func (w *Worker) flush(ctx context.Context) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+func (w *Worker) flushTable(ctx context.Context, table, topic string) {
+	if w.db == nil || w.publisher == nil {
+		return
+	}
 
-	for i := range w.records {
-		if !w.records[i].Published {
-			idx := i
-			topic := events.TopicOrderEvents
-			if w.records[idx].AggregateType == "PAYMENT" {
-				topic = events.TopicPaymentEvents
-			}
+	tx, err := w.db.BeginTx(ctx, nil)
+	if err != nil {
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
 
-			// Concurrently dispatch event via worker pool
-			_ = w.pool.Submit(func(jobCtx context.Context) error {
-				err := w.publisher.Publish(jobCtx, topic, w.records[idx].AggregateID, w.records[idx].Payload)
-				if err == nil {
-					w.mu.Lock()
-					w.records[idx].Published = true
-					w.mu.Unlock()
-				}
-				return err
-			})
+	query := fmt.Sprintf(`
+		SELECT id, aggregate_type, aggregate_id, event_type, payload, created_at
+		FROM %s
+		WHERE published = FALSE
+		ORDER BY created_at ASC
+		LIMIT 50
+		FOR UPDATE SKIP LOCKED
+	`, table)
+
+	rows, err := tx.QueryContext(ctx, query)
+	if err != nil {
+		return
+	}
+
+	var batch []OutboxRecord
+	for rows.Next() {
+		var rec OutboxRecord
+		var payloadBytes []byte
+		if err := rows.Scan(&rec.ID, &rec.AggregateType, &rec.AggregateID, &rec.EventType, &payloadBytes, &rec.CreatedAt); err != nil {
+			continue
+		}
+		rec.Payload = payloadBytes
+		batch = append(batch, rec)
+	}
+	_ = rows.Close()
+
+	for _, rec := range batch {
+		if err := w.publisher.Publish(ctx, topic, rec.AggregateID, rec.Payload); err != nil {
+			log.Printf("[OUTBOX] kafka publish failed table=%s id=%s: %v", table, rec.ID, err)
+			continue
+		}
+		updateQuery := fmt.Sprintf(`UPDATE %s SET published = TRUE WHERE id = $1`, table)
+		if _, err := tx.ExecContext(ctx, updateQuery, rec.ID); err != nil {
+			log.Printf("[OUTBOX] mark published failed table=%s id=%s: %v", table, rec.ID, err)
 		}
 	}
+
+	_ = tx.Commit()
 }

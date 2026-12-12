@@ -1,114 +1,111 @@
+// Package service manages shopping carts in Redis and validates coupons against PostgreSQL.
 package service
-
-/**
- * ============================================================================
- * SERVICE: Cart & Promotion Application Service
- * BOUNDED CONTEXT: Cart
- * PATTERN: In-Memory / Redis Fast Session Operations with Database Sync
- * 
- * WHY THIS ARCHITECTURE?
- * - Cart additions and updates are high-frequency read/write operations.
- * - Active carts live in Redis key-value store with 30-day TTL for performance.
- * - Seamless guest cart to authenticated user cart merging upon sign-in.
- * ============================================================================
- */
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
+	"database/sql"
+	"encoding/json"
 	"errors"
-	"sync"
+	"fmt"
+	"strings"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"github.com/stylehome/eshop/internal/cart/domain"
 )
 
+const cartTTL = 30 * 24 * time.Hour
+
 var (
-	ErrCartNotFound   = errors.New("cart not found")
-	ErrInvalidCoupon  = errors.New("invalid or expired coupon code")
-	ErrItemNotFound   = errors.New("cart item not found")
+	ErrCartNotFound  = errors.New("cart not found")
+	ErrInvalidCoupon = errors.New("invalid or expired coupon code")
+	ErrItemNotFound  = errors.New("cart item not found")
 )
 
 type Service struct {
-	mu      sync.RWMutex
-	carts   map[string]*domain.Cart // Key: cartID or userID
-	coupons map[string]*domain.AppliedCoupon
+	rdb redis.Cmdable
+	db  *sql.DB
 }
 
-func NewService() *Service {
-	s := &Service{
-		carts:   make(map[string]*domain.Cart),
-		coupons: make(map[string]*domain.AppliedCoupon),
-	}
-	s.seedDefaultCoupons()
-	return s
-}
-
-func (s *Service) seedDefaultCoupons() {
-	s.coupons["WELCOME10"] = &domain.AppliedCoupon{
-		Code:          "WELCOME10",
-		DiscountType:  "PERCENTAGE",
-		DiscountValue: 10, // 10% off
-	}
-	s.coupons["STYLE50"] = &domain.AppliedCoupon{
-		Code:          "STYLE50",
-		DiscountType:  "FIXED",
-		DiscountValue: 5000, // $50 off (5000 cents)
+func NewService(rdb redis.Cmdable, db *sql.DB) *Service {
+	return &Service{
+		rdb: rdb,
+		db:  db,
 	}
 }
 
-// GetOrCreateCart retrieves active cart by User ID or Guest Session Cart ID
-func (s *Service) GetOrCreateCart(ctx context.Context, identifier string, isUser bool) *domain.Cart {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	cart, exists := s.carts[identifier]
-	if !exists {
-		bytes := make([]byte, 8)
-		_, _ = rand.Read(bytes)
-		cartID := "cart_" + hex.EncodeToString(bytes)
-
-		cart = &domain.Cart{
-			ID:        cartID,
-			Items:     make([]*domain.CartItem, 0),
-			UpdatedAt: time.Now(),
-		}
-		if isUser {
-			cart.UserID = identifier
-		}
-		s.carts[identifier] = cart
-	}
-	cart.Recalculate()
-	return cart
+func cartRedisKey(identifier string) string {
+	return "cart:" + identifier
 }
 
-// AddItem adds or increments quantity for a product variant in the cart
-func (s *Service) AddItem(ctx context.Context, identifier string, isUser bool, item *domain.CartItem) *domain.Cart {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Service) loadCart(ctx context.Context, identifier string) (*domain.Cart, error) {
+	raw, err := s.rdb.Get(ctx, cartRedisKey(identifier)).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return nil, ErrCartNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("redis get cart: %w", err)
+	}
+	var c domain.Cart
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return nil, fmt.Errorf("unmarshal cart: %w", err)
+	}
+	if c.Items == nil {
+		c.Items = make([]*domain.CartItem, 0)
+	}
+	return &c, nil
+}
 
-	cart, exists := s.carts[identifier]
-	if !exists {
-		bytes := make([]byte, 8)
-		_, _ = rand.Read(bytes)
-		cartID := "cart_" + hex.EncodeToString(bytes)
-		cart = &domain.Cart{
-			ID:        cartID,
-			Items:     make([]*domain.CartItem, 0),
-			UpdatedAt: time.Now(),
-		}
-		if isUser {
-			cart.UserID = identifier
-		}
-		s.carts[identifier] = cart
+func (s *Service) saveCart(ctx context.Context, identifier string, c *domain.Cart) error {
+	c.Recalculate()
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return fmt.Errorf("marshal cart: %w", err)
+	}
+	if err := s.rdb.Set(ctx, cartRedisKey(identifier), raw, cartTTL).Err(); err != nil {
+		return fmt.Errorf("redis set cart: %w", err)
+	}
+	return nil
+}
+
+// GetOrCreateCart retrieves an active cart from Redis or creates a new one.
+func (s *Service) GetOrCreateCart(ctx context.Context, identifier string, isUser bool) (*domain.Cart, error) {
+	cart, err := s.loadCart(ctx, identifier)
+	if err == nil {
+		cart.Recalculate()
+		return cart, nil
+	}
+	if !errors.Is(err, ErrCartNotFound) {
+		return nil, err
+	}
+
+	cart = &domain.Cart{
+		ID:        uuid.NewString(),
+		Items:     make([]*domain.CartItem, 0),
+		UpdatedAt: time.Now().UTC(),
+	}
+	if isUser {
+		cart.UserID = identifier
+	}
+	if err := s.saveCart(ctx, identifier, cart); err != nil {
+		return nil, err
+	}
+	return cart, nil
+}
+
+// AddItem adds or increments a product variant inside the Redis cart.
+func (s *Service) AddItem(ctx context.Context, identifier string, isUser bool, item *domain.CartItem) (*domain.Cart, error) {
+	cart, err := s.GetOrCreateCart(ctx, identifier, isUser)
+	if err != nil {
+		return nil, err
 	}
 
 	found := false
 	for _, existing := range cart.Items {
 		if existing.VariantID == item.VariantID {
 			existing.Quantity += item.Quantity
-			existing.UpdatedAt = time.Now()
+			existing.UpdatedAt = time.Now().UTC()
 			found = true
 			break
 		}
@@ -116,30 +113,27 @@ func (s *Service) AddItem(ctx context.Context, identifier string, isUser bool, i
 
 	if !found {
 		if item.ID == "" {
-			bytes := make([]byte, 6)
-			_, _ = rand.Read(bytes)
-			item.ID = "item_" + hex.EncodeToString(bytes)
+			item.ID = uuid.NewString()
 		}
-		item.UpdatedAt = time.Now()
+		item.UpdatedAt = time.Now().UTC()
 		cart.Items = append(cart.Items, item)
 	}
 
-	cart.Recalculate()
-	return cart
+	if err := s.saveCart(ctx, identifier, cart); err != nil {
+		return nil, err
+	}
+	return cart, nil
 }
 
-// UpdateItemQuantity modifies the count of a specific cart item
+// UpdateItemQuantity updates or removes a line item in Redis.
 func (s *Service) UpdateItemQuantity(ctx context.Context, identifier string, cartItemID string, quantity int) (*domain.Cart, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	cart, exists := s.carts[identifier]
-	if !exists {
-		return nil, ErrCartNotFound
+	cart, err := s.loadCart(ctx, identifier)
+	if err != nil {
+		return nil, err
 	}
 
 	if quantity <= 0 {
-		var filtered []*domain.CartItem
+		filtered := make([]*domain.CartItem, 0, len(cart.Items))
 		for _, item := range cart.Items {
 			if item.ID != cartItemID {
 				filtered = append(filtered, item)
@@ -151,7 +145,7 @@ func (s *Service) UpdateItemQuantity(ctx context.Context, identifier string, car
 		for _, item := range cart.Items {
 			if item.ID == cartItemID {
 				item.Quantity = quantity
-				item.UpdatedAt = time.Now()
+				item.UpdatedAt = time.Now().UTC()
 				found = true
 				break
 			}
@@ -161,62 +155,78 @@ func (s *Service) UpdateItemQuantity(ctx context.Context, identifier string, car
 		}
 	}
 
-	cart.Recalculate()
+	if err := s.saveCart(ctx, identifier, cart); err != nil {
+		return nil, err
+	}
 	return cart, nil
 }
 
-// RemoveItem removes a line item from the active cart
+// RemoveItem removes a line item from the cart.
 func (s *Service) RemoveItem(ctx context.Context, identifier string, cartItemID string) (*domain.Cart, error) {
 	return s.UpdateItemQuantity(ctx, identifier, cartItemID, 0)
 }
 
-// ApplyCoupon validates coupon rules and attaches it to the cart
+// ApplyCoupon validates a coupon in promotion_schema.coupons and attaches it to the cart.
 func (s *Service) ApplyCoupon(ctx context.Context, identifier string, code string) (*domain.Cart, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	cart, exists := s.carts[identifier]
-	if !exists {
-		return nil, ErrCartNotFound
+	cart, err := s.loadCart(ctx, identifier)
+	if err != nil {
+		return nil, err
 	}
 
-	coupon, exists := s.coupons[code]
-	if !exists {
+	normalized := strings.ToUpper(strings.TrimSpace(code))
+	var coupon domain.AppliedCoupon
+	var minOrderCents int64
+	err = s.db.QueryRowContext(ctx, `
+		SELECT code, discount_type, discount_value, COALESCE(min_order_cents, 0)
+		FROM promotion_schema.coupons
+		WHERE code = $1
+		  AND is_active = TRUE
+		  AND starts_at <= NOW()
+		  AND expires_at >= NOW()
+		  AND (usage_limit IS NULL OR usage_count < usage_limit)
+	`, normalized).Scan(&coupon.Code, &coupon.DiscountType, &coupon.DiscountValue, &minOrderCents)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrInvalidCoupon
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lookup coupon: %w", err)
+	}
+
+	cart.Recalculate()
+	if cart.SubtotalCents < minOrderCents {
 		return nil, ErrInvalidCoupon
 	}
 
-	cart.Coupon = &domain.AppliedCoupon{
-		Code:          coupon.Code,
-		DiscountType:  coupon.DiscountType,
-		DiscountValue: coupon.DiscountValue,
+	cart.Coupon = &coupon
+	if err := s.saveCart(ctx, identifier, cart); err != nil {
+		return nil, err
 	}
-	cart.Recalculate()
 	return cart, nil
 }
 
-// RemoveCoupon detaches any applied discount coupon from the cart
+// RemoveCoupon detaches any active coupon from the cart.
 func (s *Service) RemoveCoupon(ctx context.Context, identifier string) (*domain.Cart, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	cart, exists := s.carts[identifier]
-	if !exists {
-		return nil, ErrCartNotFound
+	cart, err := s.loadCart(ctx, identifier)
+	if err != nil {
+		return nil, err
 	}
-
 	cart.Coupon = nil
-	cart.Recalculate()
+	if err := s.saveCart(ctx, identifier, cart); err != nil {
+		return nil, err
+	}
 	return cart, nil
 }
 
-// ClearCart empties all items in the cart (post-checkout)
-func (s *Service) ClearCart(ctx context.Context, identifier string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if cart, exists := s.carts[identifier]; exists {
-		cart.Items = make([]*domain.CartItem, 0)
-		cart.Coupon = nil
-		cart.Recalculate()
+// ClearCart empties the cart after checkout succeeds.
+func (s *Service) ClearCart(ctx context.Context, identifier string) error {
+	cart, err := s.loadCart(ctx, identifier)
+	if errors.Is(err, ErrCartNotFound) {
+		return nil
 	}
+	if err != nil {
+		return err
+	}
+	cart.Items = make([]*domain.CartItem, 0)
+	cart.Coupon = nil
+	return s.saveCart(ctx, identifier, cart)
 }

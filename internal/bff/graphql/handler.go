@@ -1,27 +1,17 @@
+// Package graphql exposes the BFF HTTP handler for catalog, search, cart, and order operations.
 package graphql
-
-/**
- * ============================================================================
- * PACKAGE: internal/bff/graphql
- * TECHNOLOGY: Pure Go Standard Library (net/http, encoding/json)
- * PATTERN: Backend-For-Frontend (BFF) GraphQL Execution Engine
- * 
- * WHY GRAPHQL BFF WITH STANDARD LIBRARY?
- * 1. Single Entrypoint for Client SPA: Consolidates microservices (Catalog, Search, Cart, Orders).
- * 2. Over-Fetching Elimination: Mobile and web clients retrieve exact fields needed.
- * 3. Zero-Framework Middleware Compatibility: Embeds natively into Go standard `http.Handler`.
- * ============================================================================
- */
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"sync"
 
+	"github.com/google/uuid"
 	cartDomain "github.com/stylehome/eshop/internal/cart/domain"
 	cartService "github.com/stylehome/eshop/internal/cart/service"
 	catalogDomain "github.com/stylehome/eshop/internal/catalog/domain"
@@ -33,19 +23,21 @@ import (
 	searchService "github.com/stylehome/eshop/internal/search/service"
 )
 
+type sessionContextKey struct{}
+
 type GraphQLRequest struct {
-	Query         string                 `json:"query"`
-	OperationName string                 `json:"operationName,omitempty"`
-	Variables     map[string]interface{} `json:"variables,omitempty"`
+	Query         string         `json:"query"`
+	OperationName string         `json:"operationName,omitempty"`
+	Variables     map[string]any `json:"variables,omitempty"`
 }
 
 type GraphQLResponse struct {
-	Data   interface{}    `json:"data,omitempty"`
+	Data   any            `json:"data,omitempty"`
 	Errors []GraphQLError `json:"errors,omitempty"`
 }
 
 type GraphQLError struct {
-	Message string `json:"message"`
+	Message string   `json:"message"`
 	Path    []string `json:"path,omitempty"`
 }
 
@@ -81,7 +73,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Failed to read request body", http.StatusBadRequest)
 		return
 	}
-	defer r.Body.Close()
+	defer func() { _ = r.Body.Close() }()
 
 	var req GraphQLRequest
 	if err := json.Unmarshal(body, &req); err != nil {
@@ -90,74 +82,141 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
+	if sessionHdr := strings.TrimSpace(r.Header.Get("X-Session-ID")); sessionHdr != "" {
+		ctx = context.WithValue(ctx, sessionContextKey{}, sessionHdr)
+	}
+
 	res := h.Execute(ctx, req)
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(res)
 }
 
-// Execute resolves queries and mutations against internal services
-func (h *Handler) Execute(ctx context.Context, req GraphQLRequest) GraphQLResponse {
-	q := strings.TrimSpace(req.Query)
+// resolveActorID returns a canonical UUID for the authenticated user or guest session.
+func resolveActorID(ctx context.Context) (string, bool) {
+	if userID, ok := ctx.Value(middleware.UserIDKey).(string); ok && userID != "" {
+		return normalizeUUID(userID), true
+	}
+	if sessID, ok := ctx.Value(sessionContextKey{}).(string); ok && sessID != "" {
+		return normalizeUUID(sessID), false
+	}
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("anonymous-session")).String(), false
+}
 
-	// User identifier from context or guest session header
-	userID, _ := ctx.Value(middleware.UserIDKey).(string)
-	sessionID := "guest_session_default"
-	if userID != "" {
-		sessionID = userID
+func normalizeUUID(raw string) string {
+	if parsed, err := uuid.Parse(raw); err == nil {
+		return parsed.String()
+	}
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(raw)).String()
+}
+
+// ParsePlaceOrderInput validates and extracts checkout fields from GraphQL mutation variables.
+func ParsePlaceOrderInput(vars map[string]any) (ordersDomain.Address, ordersDomain.Address, string, string, string, error) {
+	if vars == nil {
+		return ordersDomain.Address{}, ordersDomain.Address{}, "", "", "", errors.New("checkout input is required")
+	}
+	input, ok := vars["input"].(map[string]any)
+	if !ok {
+		return ordersDomain.Address{}, ordersDomain.Address{}, "", "", "", errors.New("checkout input object is required")
 	}
 
-	// 1. MUTATION: AddToCart
+	shipMap, ok := input["shippingAddress"].(map[string]any)
+	if !ok {
+		return ordersDomain.Address{}, ordersDomain.Address{}, "", "", "", errors.New("shippingAddress is required")
+	}
+	shipping := parseAddress(shipMap)
+	if shipping.FullName == "" || shipping.StreetLine1 == "" || shipping.City == "" || shipping.PostalCode == "" || shipping.CountryCode == "" {
+		return ordersDomain.Address{}, ordersDomain.Address{}, "", "", "", errors.New("shippingAddress must include fullName, streetLine1, city, postalCode, and countryCode")
+	}
+
+	billing := shipping
+	if billMap, ok := input["billingAddress"].(map[string]any); ok {
+		billing = parseAddress(billMap)
+	}
+
+	paymentMethod := stringField(input, "paymentMethod")
+	if paymentMethod == "" {
+		paymentMethod = "CREDIT_CARD"
+	}
+	paymentToken := stringField(input, "paymentToken")
+	if paymentToken == "" {
+		return ordersDomain.Address{}, ordersDomain.Address{}, "", "", "", errors.New("paymentToken is required")
+	}
+	idempKey := stringField(input, "idempotencyKey")
+
+	return shipping, billing, paymentMethod, paymentToken, idempKey, nil
+}
+
+func parseAddress(m map[string]any) ordersDomain.Address {
+	return ordersDomain.Address{
+		FullName:      stringField(m, "fullName"),
+		StreetLine1:   stringField(m, "streetLine1"),
+		StreetLine2:   stringField(m, "streetLine2"),
+		City:          stringField(m, "city"),
+		StateProvince: stringField(m, "stateProvince"),
+		PostalCode:    stringField(m, "postalCode"),
+		CountryCode:   stringField(m, "countryCode"),
+		PhoneNumber:   stringField(m, "phoneNumber"),
+	}
+}
+
+func stringField(m map[string]any, key string) string {
+	v, _ := m[key].(string)
+	return strings.TrimSpace(v)
+}
+
+// Execute resolves GraphQL queries and mutations against PostgreSQL, Redis, and Elasticsearch services.
+func (h *Handler) Execute(ctx context.Context, req GraphQLRequest) GraphQLResponse {
+	q := strings.TrimSpace(req.Query)
+	actorID, isUser := resolveActorID(ctx)
+
+	// 1. Mutation: addToCart
 	if strings.Contains(q, "addToCart") {
 		var variantID string
-		var qty int = 1
-		if vars := req.Variables; vars != nil {
-			if input, ok := vars["input"].(map[string]interface{}); ok {
+		qty := 1
+		if req.Variables != nil {
+			if input, ok := req.Variables["input"].(map[string]any); ok {
 				if v, ok := input["variantId"].(string); ok {
-					variantID = v
+					variantID = strings.TrimSpace(v)
 				}
-				if qNum, ok := input["quantity"].(float64); ok {
+				if qNum, ok := input["quantity"].(float64); ok && int(qNum) > 0 {
 					qty = int(qNum)
 				}
 			}
 		}
-
-		// Find item in catalog
-		var foundItem *cartDomain.CartItem
-		for _, p := range h.catalogSvc.ListAllProducts(ctx) {
-			for _, v := range p.Variants {
-				if v.ID == variantID || variantID == "" {
-					foundItem = &cartDomain.CartItem{
-						VariantID:      v.ID,
-						SKU:            v.SKU,
-						ProductTitle:   p.Title,
-						VariantTitle:   v.Title,
-						UnitPriceCents: v.PriceCents,
-						Quantity:       qty,
-						ImageURL:       v.ImageURL,
-					}
-					break
-				}
-			}
-			if foundItem != nil {
-				break
-			}
+		if variantID == "" {
+			return GraphQLResponse{Errors: []GraphQLError{{Message: "variantId is required"}}}
 		}
 
-		if foundItem == nil {
-			return GraphQLResponse{Errors: []GraphQLError{{Message: "Variant not found"}}}
+		v, productID, productTitle, err := h.catalogSvc.GetVariantByID(ctx, variantID)
+		if err != nil {
+			return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
 		}
 
-		cart := h.cartSvc.AddItem(ctx, sessionID, userID != "", foundItem)
-		return GraphQLResponse{Data: map[string]interface{}{"addToCart": cart}}
+		item := &cartDomain.CartItem{
+			ProductID:      productID,
+			VariantID:      v.ID,
+			SKU:            v.SKU,
+			ProductTitle:   productTitle,
+			VariantTitle:   v.Title,
+			UnitPriceCents: v.PriceCents,
+			Quantity:       qty,
+			ImageURL:       v.ImageURL,
+		}
+
+		cart, err := h.cartSvc.AddItem(ctx, actorID, isUser, item)
+		if err != nil {
+			return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
+		}
+		return GraphQLResponse{Data: map[string]any{"addToCart": cart}}
 	}
 
-	// 2. MUTATION: UpdateCartItemQuantity
+	// 2. Mutation: updateCartItemQuantity
 	if strings.Contains(q, "updateCartItemQuantity") {
 		var itemID string
 		var qty int
-		if vars := req.Variables; vars != nil {
-			if input, ok := vars["input"].(map[string]interface{}); ok {
+		if req.Variables != nil {
+			if input, ok := req.Variables["input"].(map[string]any); ok {
 				if id, ok := input["cartItemId"].(string); ok {
 					itemID = id
 				}
@@ -166,73 +225,70 @@ func (h *Handler) Execute(ctx context.Context, req GraphQLRequest) GraphQLRespon
 				}
 			}
 		}
-		cart, err := h.cartSvc.UpdateItemQuantity(ctx, sessionID, itemID, qty)
+		cart, err := h.cartSvc.UpdateItemQuantity(ctx, actorID, itemID, qty)
 		if err != nil {
 			return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
 		}
-		return GraphQLResponse{Data: map[string]interface{}{"updateCartItemQuantity": cart}}
+		return GraphQLResponse{Data: map[string]any{"updateCartItemQuantity": cart}}
 	}
 
-	// 3. MUTATION: ApplyCoupon
+	// 3. Mutation: applyCoupon
 	if strings.Contains(q, "applyCoupon") {
 		var code string
-		if vars := req.Variables; vars != nil {
-			if c, ok := vars["code"].(string); ok {
+		if req.Variables != nil {
+			if c, ok := req.Variables["code"].(string); ok {
 				code = c
 			}
 		}
-		cart, err := h.cartSvc.ApplyCoupon(ctx, sessionID, code)
+		cart, err := h.cartSvc.ApplyCoupon(ctx, actorID, code)
 		if err != nil {
 			return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
 		}
-		return GraphQLResponse{Data: map[string]interface{}{"applyCoupon": cart}}
+		return GraphQLResponse{Data: map[string]any{"applyCoupon": cart}}
 	}
 
-	// 4. MUTATION: PlaceOrder (CQRS Saga Orchestration)
+	// 4. Mutation: placeOrder
 	if strings.Contains(q, "placeOrder") {
-		cart := h.cartSvc.GetOrCreateCart(ctx, sessionID, userID != "")
+		shipping, billing, paymentMethod, paymentToken, idempKey, err := ParsePlaceOrderInput(req.Variables)
+		if err != nil {
+			return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
+		}
+
+		cart, err := h.cartSvc.GetOrCreateCart(ctx, actorID, isUser)
+		if err != nil {
+			return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
+		}
 		if len(cart.Items) == 0 {
 			return GraphQLResponse{Errors: []GraphQLError{{Message: "Cart is empty"}}}
 		}
 
-		var lineItems []ordersDomain.OrderLineItem
+		if idempKey == "" {
+			idempKey = fmt.Sprintf("order_%s_%d", actorID, cart.UpdatedAt.UnixNano())
+		}
+
+		lineItems := make([]ordersDomain.OrderLineItem, 0, len(cart.Items))
 		for _, it := range cart.Items {
 			lineItems = append(lineItems, ordersDomain.OrderLineItem{
-				VariantID:      it.VariantID,
-				SKU:            it.SKU,
-				ProductTitle:   it.ProductTitle,
-				VariantTitle:   it.VariantTitle,
-				UnitPriceCents: it.UnitPriceCents,
+				ProductID:       it.ProductID,
+				VariantID:       it.VariantID,
+				SKU:             it.SKU,
+				ProductTitle:    it.ProductTitle,
+				VariantTitle:    it.VariantTitle,
+				UnitPriceCents:  it.UnitPriceCents,
 				TotalPriceCents: it.TotalPriceCents(),
-				Quantity:       it.Quantity,
-				ImageURL:       it.ImageURL,
+				Quantity:        it.Quantity,
+				ImageURL:        it.ImageURL,
 			})
 		}
 
 		cmd := ordersApplication.PlaceOrderCommand{
-			UserID:         sessionID,
-			IdempotencyKey: fmt.Sprintf("idemp_%d", cart.UpdatedAt.UnixNano()),
-			Items:          lineItems,
-			ShippingAddress: ordersDomain.Address{
-				FullName:      "Jane Doe",
-				StreetLine1:   "742 Evergreen Terrace",
-				City:          "Springfield",
-				StateProvince: "OR",
-				PostalCode:    "97477",
-				CountryCode:   "US",
-				PhoneNumber:   "+1 555 0199",
-			},
-			BillingAddress: ordersDomain.Address{
-				FullName:      "Jane Doe",
-				StreetLine1:   "742 Evergreen Terrace",
-				City:          "Springfield",
-				StateProvince: "OR",
-				PostalCode:    "97477",
-				CountryCode:   "US",
-				PhoneNumber:   "+1 555 0199",
-			},
-			PaymentMethod:   "CREDIT_CARD",
-			PaymentToken:    "tok_visa_valid",
+			UserID:          actorID,
+			IdempotencyKey:  idempKey,
+			Items:           lineItems,
+			ShippingAddress: shipping,
+			BillingAddress:  billing,
+			PaymentMethod:   paymentMethod,
+			PaymentToken:    paymentToken,
 			SubtotalCents:   cart.SubtotalCents,
 			DiscountCents:   cart.DiscountCents,
 			ShippingCents:   cart.ShippingCents,
@@ -242,19 +298,18 @@ func (h *Handler) Execute(ctx context.Context, req GraphQLRequest) GraphQLRespon
 
 		order, err := h.ordersSvc.PlaceOrder(ctx, cmd)
 		if err != nil {
-			return GraphQLResponse{Data: map[string]interface{}{
-				"placeOrder": map[string]interface{}{
+			return GraphQLResponse{Data: map[string]any{
+				"placeOrder": map[string]any{
 					"success":      false,
 					"errorMessage": err.Error(),
 				},
 			}}
 		}
 
-		// Clear cart after successful placement
-		h.cartSvc.ClearCart(ctx, sessionID)
+		_ = h.cartSvc.ClearCart(ctx, actorID)
 
-		return GraphQLResponse{Data: map[string]interface{}{
-			"placeOrder": map[string]interface{}{
+		return GraphQLResponse{Data: map[string]any{
+			"placeOrder": map[string]any{
 				"success":       true,
 				"order":         order,
 				"transactionId": order.TransactionID,
@@ -262,11 +317,11 @@ func (h *Handler) Execute(ctx context.Context, req GraphQLRequest) GraphQLRespon
 		}}
 	}
 
-	// 5. QUERY: SearchProducts (Elasticsearch)
+	// 5. Query: searchProducts
 	if strings.Contains(q, "searchProducts") {
 		var input searchService.SearchQueryInput
-		if vars := req.Variables; vars != nil {
-			if rawInput, ok := vars["input"].(map[string]interface{}); ok {
+		if req.Variables != nil {
+			if rawInput, ok := req.Variables["input"].(map[string]any); ok {
 				if queryStr, ok := rawInput["query"].(string); ok {
 					input.Query = queryStr
 				}
@@ -276,29 +331,54 @@ func (h *Handler) Execute(ctx context.Context, req GraphQLRequest) GraphQLRespon
 				if sort, ok := rawInput["sortBy"].(string); ok {
 					input.SortBy = sort
 				}
+				if brands, ok := rawInput["brands"].([]any); ok {
+					for _, b := range brands {
+						if bs, ok := b.(string); ok {
+							input.Brands = append(input.Brands, bs)
+						}
+					}
+				}
+				if minP, ok := rawInput["minPrice"].(float64); ok {
+					input.MinPrice = int64(minP)
+				}
+				if maxP, ok := rawInput["maxPrice"].(float64); ok {
+					input.MaxPrice = int64(maxP)
+				}
+				if pg, ok := rawInput["page"].(float64); ok {
+					input.Page = int(pg)
+				}
+				if lim, ok := rawInput["limit"].(float64); ok {
+					input.Limit = int(lim)
+				}
 			}
 		}
-		res := h.searchSvc.Search(ctx, input)
-		return GraphQLResponse{Data: map[string]interface{}{"searchProducts": res}}
+		res, err := h.searchSvc.Search(ctx, input)
+		if err != nil {
+			return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
+		}
+		return GraphQLResponse{Data: map[string]any{"searchProducts": res}}
 	}
 
-	// 6. QUERY: SearchSuggestions (Elasticsearch Autocomplete)
+	// 6. Query: searchSuggestions
 	if strings.Contains(q, "searchSuggestions") {
 		prefix := ""
-		if vars := req.Variables; vars != nil {
-			if p, ok := vars["prefix"].(string); ok {
+		if req.Variables != nil {
+			if p, ok := req.Variables["prefix"].(string); ok {
 				prefix = p
 			}
 		}
-		suggestions := h.searchSvc.Autocomplete(ctx, prefix)
-		return GraphQLResponse{Data: map[string]interface{}{"searchSuggestions": suggestions}}
+		suggestions, err := h.searchSvc.Autocomplete(ctx, prefix)
+		if err != nil {
+			return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
+		}
+		return GraphQLResponse{Data: map[string]any{"searchSuggestions": suggestions}}
 	}
 
-	// 7. QUERY: ProductBySlug
+	// 7. Query: productBySlug
 	if strings.Contains(q, "productBySlug") {
 		var slug string
-		if vars := req.Variables; vars != nil {
-			if s, ok := vars["slug"].(string); ok {
+		if req.Variables != nil {
+			if s, ok := req.Variables["slug"].(string); ok {
 				slug = s
 			}
 		}
@@ -306,83 +386,82 @@ func (h *Handler) Execute(ctx context.Context, req GraphQLRequest) GraphQLRespon
 		if err != nil {
 			return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
 		}
-		return GraphQLResponse{Data: map[string]interface{}{"productBySlug": p}}
+		return GraphQLResponse{Data: map[string]any{"productBySlug": p}}
 	}
 
-	// 8. QUERY: Categories
+	// 8. Query: categories
 	if strings.Contains(q, "categories") {
-		cats := h.catalogSvc.ListCategories(ctx)
-		return GraphQLResponse{Data: map[string]interface{}{"categories": cats}}
+		cats, err := h.catalogSvc.ListCategories(ctx)
+		if err != nil {
+			return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
+		}
+		return GraphQLResponse{Data: map[string]any{"categories": cats}}
 	}
 
-	// 9. QUERY: Cart
+	// 9. Query: cart
 	if strings.Contains(q, "cart") {
-		cart := h.cartSvc.GetOrCreateCart(ctx, sessionID, userID != "")
-		return GraphQLResponse{Data: map[string]interface{}{"cart": cart}}
+		cart, err := h.cartSvc.GetOrCreateCart(ctx, actorID, isUser)
+		if err != nil {
+			return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
+		}
+		return GraphQLResponse{Data: map[string]any{"cart": cart}}
 	}
 
-	// 10. QUERY: MyOrders
+	// 10. Query: myOrders
 	if strings.Contains(q, "myOrders") {
-		orders := h.ordersSvc.ListOrdersByUser(ctx, sessionID)
-		return GraphQLResponse{Data: map[string]interface{}{
-			"myOrders": map[string]interface{}{
+		orders, err := h.ordersSvc.ListOrdersByUser(ctx, actorID)
+		if err != nil {
+			return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
+		}
+		return GraphQLResponse{Data: map[string]any{
+			"myOrders": map[string]any{
 				"orders": orders,
-				"pageInfo": map[string]interface{}{
+				"pageInfo": map[string]any{
 					"totalItems": len(orders),
 				},
 			},
 		}}
 	}
 
-	/**
-	 * ============================================================================
-	 * CONCURRENCY PATTERN: Fan-Out / Fan-In Parallel Aggregations (sync.WaitGroup)
-	 * 
-	 * WHY PARALLEL RESOLVER EXECUTION?
-	 * When the homepage or catalog renders, it requires:
-	 * 1. Product Catalog items
-	 * 2. Categories hierarchy
-	 * 3. User's active Cart state
-	 * Instead of serial execution (T1 + T2 + T3 = 150ms), executing all 3 resolvers
-	 * concurrently in separate goroutines reduces latency to max(T1, T2, T3) = 50ms.
-	 * ============================================================================
-	 */
+	// Aggregate home page data concurrently across catalog and cart services.
 	if strings.Contains(q, "HomeAggregate") || strings.Contains(q, "products") {
 		var wg sync.WaitGroup
 		var prods []*catalogDomain.Product
 		var cats []*catalogDomain.Category
 		var cart *cartDomain.Cart
+		var prodErr, catErr, cartErr error
 
 		wg.Add(3)
-
-		// Goroutine 1: Fetch Products
 		go func() {
 			defer wg.Done()
-			prods = h.catalogSvc.ListAllProducts(ctx)
+			prods, prodErr = h.catalogSvc.ListAllProducts(ctx)
 		}()
-
-		// Goroutine 2: Fetch Categories
 		go func() {
 			defer wg.Done()
-			cats = h.catalogSvc.ListCategories(ctx)
+			cats, catErr = h.catalogSvc.ListCategories(ctx)
 		}()
-
-		// Goroutine 3: Fetch Cart
 		go func() {
 			defer wg.Done()
-			cart = h.cartSvc.GetOrCreateCart(ctx, sessionID, userID != "")
+			cart, cartErr = h.cartSvc.GetOrCreateCart(ctx, actorID, isUser)
 		}()
-
 		wg.Wait()
 
-		return GraphQLResponse{Data: map[string]interface{}{
+		for _, err := range []error{prodErr, catErr, cartErr} {
+			if err != nil {
+				return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
+			}
+		}
+
+		return GraphQLResponse{Data: map[string]any{
 			"products":   prods,
 			"categories": cats,
 			"cart":       cart,
 		}}
 	}
 
-	// Default fallback: return all featured products
-	prods := h.catalogSvc.ListAllProducts(ctx)
-	return GraphQLResponse{Data: map[string]interface{}{"products": prods}}
+	prods, err := h.catalogSvc.ListAllProducts(ctx)
+	if err != nil {
+		return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
+	}
+	return GraphQLResponse{Data: map[string]any{"products": prods}}
 }

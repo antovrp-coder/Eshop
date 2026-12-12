@@ -1,12 +1,5 @@
 package main
 
-/**
- * ============================================================================
- * SERVICE: StyleHome BFF & Microservices API Server
- * RUNTIME: Pure Go Standard Library (net/http)
- * ============================================================================
- */
-
 import (
 	"context"
 	"encoding/json"
@@ -24,89 +17,124 @@ import (
 	ordersApplication "github.com/stylehome/eshop/internal/orders/application"
 	ordersService "github.com/stylehome/eshop/internal/orders/service"
 	paymentService "github.com/stylehome/eshop/internal/payment/service"
+	"github.com/stylehome/eshop/internal/pkg/cache"
 	"github.com/stylehome/eshop/internal/pkg/database"
 	"github.com/stylehome/eshop/internal/pkg/idempotency"
+	"github.com/stylehome/eshop/internal/pkg/kafka"
 	"github.com/stylehome/eshop/internal/pkg/middleware"
 	"github.com/stylehome/eshop/internal/pkg/outbox"
 	searchService "github.com/stylehome/eshop/internal/search/service"
 )
 
 func main() {
-	log.Println("================================================================")
-	log.Println("  STYLEHOME E-COMMERCE PLATFORM (DATABASE: Eshop)")
-	log.Println("  Architecture: Zero-Framework Go net/http + GraphQL BFF + gRPC + CQRS")
-	log.Println("================================================================")
-
-	// 1. Initialize Root Context & Shared Infrastructure
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	dbCfg := database.DefaultConfig()
-	dbPool, err := database.Connect(ctx, dbCfg)
+	// 1. Connect PostgreSQL
+	dbPool, err := database.Connect(ctx, database.DefaultConfig())
 	if err != nil {
-		log.Printf("[DATABASE INIT] %v", err)
+		log.Fatalf("postgres connection required: %v", err)
 	}
-	defer func() {
-		if dbPool != nil && dbPool.DB != nil {
-			_ = dbPool.Close()
-		}
-	}()
+	defer func() { _ = dbPool.Close() }()
 
-	idempMgr := idempotency.NewManager(24 * time.Hour)
-	memPub := outbox.NewMemoryPublisher()
-	outboxWorker := outbox.NewWorker(memPub)
+	if os.Getenv("AUTO_MIGRATE") == "true" {
+		if err := dbPool.ExecSQLFile(ctx, "schema/migrations/001_initial_eshop_schema.sql"); err != nil {
+			log.Fatalf("apply schema migration: %v", err)
+		}
+		if err := dbPool.ExecSQLFile(ctx, "schema/migrations/002_seed_eshop_data.sql"); err != nil {
+			log.Fatalf("apply seed migration: %v", err)
+		}
+	}
+
+	// 2. Connect Redis
+	redisClient, err := cache.Connect(ctx, cache.DefaultConfig())
+	if err != nil {
+		log.Fatalf("redis connection required: %v", err)
+	}
+	defer func() { _ = redisClient.Close() }()
+
+	// 3. Initialize Kafka producer and transactional outbox worker
+	kafkaProducer := kafka.NewProducer(kafka.DefaultConfig())
+	defer func() { _ = kafkaProducer.Close() }()
+
+	outboxWorker := outbox.NewWorker(dbPool.DB, kafkaProducer)
 	outboxWorker.Start(ctx)
 
-	// 2. Initialize Microservices & Domain Services
-	invSvc := inventoryService.NewService(ctx)
-	paySvc := paymentService.NewService(idempMgr)
-	catSvc := catalogService.NewService()
-	srcSvc := searchService.NewService(catSvc)
-	crtSvc := cartService.NewService()
+	// 4. Initialize services backed by PostgreSQL, Redis, and Elasticsearch
+	idempMgr := idempotency.NewManager(redisClient.Client, 24*time.Hour)
+	invSvc := inventoryService.NewService(ctx, dbPool.DB)
+	paySvc := paymentService.NewService(dbPool.DB, idempMgr, nil)
+	catSvc := catalogService.NewService(dbPool.DB)
+	srcSvc := searchService.NewService(os.Getenv("ELASTICSEARCH_URL"), catSvc)
+	crtSvc := cartService.NewService(redisClient.Client, dbPool.DB)
 
-	sagaOrchestrator := ordersApplication.NewOrderSagaOrchestrator(invSvc, paySvc, outboxWorker)
-	ordSvc := ordersService.NewService(sagaOrchestrator)
+	if err := srcSvc.EnsureIndex(ctx); err != nil {
+		log.Printf("[ELASTICSEARCH] ensure index warning: %v", err)
+	} else if err := srcSvc.SyncCatalog(ctx); err != nil {
+		log.Printf("[ELASTICSEARCH] catalog sync warning: %v", err)
+	}
 
-	// 3. Initialize GraphQL BFF Engine
+	sagaOrchestrator := ordersApplication.NewOrderSagaOrchestrator(dbPool.DB, invSvc, paySvc)
+	ordSvc := ordersService.NewService(dbPool.DB, sagaOrchestrator)
+
 	gqlHandler := graphql.NewHandler(catSvc, srcSvc, crtSvc, ordSvc)
 
-	// 4. Setup Pure net/http Standard Library Mux
 	mux := http.NewServeMux()
 
-	// Health Check Probe (Kubernetes Liveness / Readiness)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		reqCtx := r.Context()
+		pgOK := dbPool.Healthy(reqCtx)
+		redisOK := redisClient.Healthy(reqCtx)
+		esOK := srcSvc.Healthy(reqCtx)
+		kafkaOK := kafkaProducer.Healthy(reqCtx)
+
+		statusStr := func(ok bool) string {
+			if ok {
+				return "connected"
+			}
+			return "unavailable"
+		}
+
+		overall := "ok"
+		code := http.StatusOK
+		if !pgOK || !redisOK || !esOK || !kafkaOK {
+			overall = "degraded"
+			code = http.StatusServiceUnavailable
+		}
+
 		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
 		_ = json.NewEncoder(w).Encode(map[string]string{
-			"status":   "UP",
-			"database": "Eshop (PostgreSQL connected)",
-			"redis":    "Healthy",
-			"kafka":    "Connected",
-			"time":     time.Now().UTC().Format(time.RFC3339),
+			"status":        overall,
+			"database":      statusStr(pgOK),
+			"redis":         statusStr(redisOK),
+			"elasticsearch": statusStr(esOK),
+			"kafka":         statusStr(kafkaOK),
+			"time":          time.Now().UTC().Format(time.RFC3339),
 		})
 	})
 
-	// GraphQL BFF Endpoint
 	mux.Handle("/graphql", gqlHandler)
 
-	// REST Webhook Endpoint for External Payment Gateways (Stripe / Adyen)
 	mux.HandleFunc("/api/webhooks/payment", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		log.Printf("[REST WEBHOOK] Ingested external payment event signature: %s", r.Header.Get("Stripe-Signature"))
+		log.Printf("[WEBHOOK] payment signature=%s", r.Header.Get("Stripe-Signature"))
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"received": true}`))
 	})
 
-	// 5. Middleware Pipeline Composition
+	jwtSecret := os.Getenv("JWT_SECRET")
 	pipeline := middleware.Chain(
 		middleware.RequestID(),
 		middleware.Logger(),
 		middleware.Recovery(),
 		middleware.CORS([]string{"*"}),
-		middleware.RateLimiter(600), // 600 req/min
-		middleware.AuthContextExtract(),
+		middleware.RateLimiter(redisClient.Client, 600),
+		middleware.AuthContextExtract(jwtSecret),
 	)
 
 	port := os.Getenv("PORT")
@@ -122,13 +150,10 @@ func main() {
 		IdleTimeout:  60 * time.Second,
 	}
 
-	// 6. Graceful Shutdown Handling
 	go func() {
-		log.Printf("[SERVER STARTED] Listening on http://localhost:%s", port)
-		log.Printf("[GRAPHQL BFF]   Available at http://localhost:%s/graphql", port)
-		log.Printf("[HEALTH PROBE]  Available at http://localhost:%s/healthz", port)
+		log.Printf("listening on http://localhost:%s (graphql=/graphql, health=/healthz)", port)
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("Server listen error: %v", err)
+			log.Fatalf("server listen error: %v", err)
 		}
 	}()
 
@@ -136,13 +161,14 @@ func main() {
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
 
-	log.Println("[SHUTDOWN] Terminating server gracefully...")
+	log.Println("shutting down server...")
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
 
+	invSvc.Stop()
 	outboxWorker.Stop()
 	if err := server.Shutdown(shutdownCtx); err != nil {
-		log.Printf("[SHUTDOWN ERROR] %v", err)
+		log.Printf("shutdown error: %v", err)
 	}
-	log.Println("[SHUTDOWN] StyleHome server exited clean.")
+	log.Println("server stopped")
 }

@@ -1,10 +1,3 @@
-/**
- * ============================================================================
- * SERVICE: StyleHome GraphQL Client & Query Fetcher
- * TECHNOLOGY: Plain Fetch + React Query Integration
- * ============================================================================
- */
-
 export interface ProductAttribute {
   name: string;
   value: string;
@@ -122,10 +115,22 @@ export interface Category {
 
 const GRAPHQL_ENDPOINT = '/graphql';
 
+function getSessionId(): string {
+  let id = localStorage.getItem('stylehome_session_id');
+  if (!id) {
+    id = typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? crypto.randomUUID()
+      : `sess_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    localStorage.setItem('stylehome_session_id', id);
+  }
+  return id;
+}
+
 export async function fetchGraphQL<T = any>(query: string, variables?: Record<string, any>): Promise<T> {
   const token = localStorage.getItem('stylehome_token');
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    'X-Session-ID': getSessionId(),
   };
   if (token) {
     headers['Authorization'] = `Bearer ${token}`;
@@ -249,13 +254,27 @@ export const api = {
   },
 
   // Checkout & Orders
-  async placeOrder(): Promise<{ success: boolean; order?: Order; errorMessage?: string }> {
+  async placeOrder(input: {
+    shippingAddress: {
+      fullName: string;
+      streetLine1: string;
+      streetLine2?: string;
+      city: string;
+      stateProvince: string;
+      postalCode: string;
+      countryCode: string;
+      phoneNumber: string;
+    };
+    paymentMethod: string;
+    paymentToken: string;
+    idempotencyKey?: string;
+  }): Promise<{ success: boolean; order?: Order; errorMessage?: string }> {
     const query = `
-      mutation PlaceOrder {
-        placeOrder
+      mutation PlaceOrder($input: PlaceOrderInput!) {
+        placeOrder(input: $input)
       }
     `;
-    const data = await fetchGraphQL(query);
+    const data = await fetchGraphQL(query, { input });
     return data.placeOrder;
   },
 

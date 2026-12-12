@@ -1,9 +1,6 @@
 version: '3.8'
 
 services:
-  # ===========================================================================
-  # 1. PRIMARY TRANSACTIONAL DATABASE (Eshop PostgreSQL Cluster)
-  # ===========================================================================
   postgres-db:
     image: postgres:16-alpine
     container_name: stylehome-postgres
@@ -17,15 +14,13 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./schema/migrations/001_initial_eshop_schema.sql:/docker-entrypoint-initdb.d/001_initial_eshop_schema.sql
+      - ./schema/migrations/002_seed_eshop_data.sql:/docker-entrypoint-initdb.d/002_seed_eshop_data.sql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U eshop_admin -d Eshop"]
       interval: 10s
       timeout: 5s
       retries: 5
 
-  # ===========================================================================
-  # 2. PRODUCT SEARCH & DISCOVERY (Elasticsearch Cluster)
-  # ===========================================================================
   elasticsearch:
     image: docker.elastic.co/elasticsearch/elasticsearch:8.12.2
     container_name: stylehome-elasticsearch
@@ -44,9 +39,6 @@ services:
       timeout: 10s
       retries: 5
 
-  # ===========================================================================
-  # 3. DISTRIBUTED IN-MEMORY STORE (Redis Cluster)
-  # ===========================================================================
   redis:
     image: redis:7-alpine
     container_name: stylehome-redis
@@ -62,9 +54,6 @@ services:
       timeout: 5s
       retries: 5
 
-  # ===========================================================================
-  # 4. EVENT STREAMING BUS (Apache Kafka & Zookeeper)
-  # ===========================================================================
   zookeeper:
     image: confluentinc/cp-zookeeper:7.6.0
     container_name: stylehome-zookeeper
@@ -89,9 +78,6 @@ services:
       KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT_INTERNAL
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
 
-  # ===========================================================================
-  # 5. GO STANDARD LIBRARY BFF & MICROSERVICES ENGINE
-  # ===========================================================================
   backend-bff:
     build:
       context: .
@@ -105,12 +91,17 @@ services:
         condition: service_healthy
       elasticsearch:
         condition: service_healthy
+      kafka:
+        condition: service_started
     environment:
       PORT: 8080
       DATABASE_URL: postgres://eshop_admin:eshop_secure_password_2026@postgres-db:5432/Eshop?sslmode=disable
       REDIS_ADDR: redis:6379
+      REDIS_PASSWORD: redis_secure_pass_2026
       ELASTICSEARCH_URL: http://elasticsearch:9200
       KAFKA_BROKERS: kafka:29092
+      JWT_SECRET: change_me_in_production
+      AUTO_MIGRATE: "false"
     ports:
       - "8080:8080"
 

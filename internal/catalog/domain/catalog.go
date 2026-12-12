@@ -1,12 +1,5 @@
+// Package domain defines product catalog models.
 package domain
-
-/**
- * ============================================================================
- * DOMAIN: CATALOG & MERCHANDISING
- * BOUNDED CONTEXT: Catalog
- * PATTERN: DDD Aggregate Root
- * ============================================================================
- */
 
 import "time"
 
@@ -36,21 +29,21 @@ type Category struct {
 }
 
 type Product struct {
-	ID            string            `json:"id"`
-	Title         string            `json:"title"`
-	Slug          string            `json:"slug"`
-	Description   string            `json:"description"`
-	Brand         string            `json:"brand"`
-	CategorySlug  string            `json:"category_slug"`
-	Tags          []string          `json:"tags"`
+	ID             string           `json:"id"`
+	Title          string           `json:"title"`
+	Slug           string           `json:"slug"`
+	Description    string           `json:"description"`
+	Brand          string           `json:"brand"`
+	CategorySlug   string           `json:"category_slug"`
+	Tags           []string         `json:"tags"`
 	BasePriceCents int64            `json:"base_price_cents"`
-	Currency      string            `json:"currency"`
-	Variants      []ProductVariant  `json:"variants"`
-	Images        []string          `json:"images"`
-	FeaturedImage string            `json:"featured_image"`
-	AverageRating float64           `json:"average_rating"`
-	ReviewCount   int               `json:"review_count"`
-	IsFeatured    bool              `json:"is_featured"`
-	CreatedAt     time.Time         `json:"created_at"`
-	UpdatedAt     time.Time         `json:"updated_at"`
+	Currency       string           `json:"currency"`
+	Variants       []ProductVariant `json:"variants"`
+	Images         []string         `json:"images"`
+	FeaturedImage  string           `json:"featured_image"`
+	AverageRating  float64          `json:"average_rating"`
+	ReviewCount    int              `json:"review_count"`
+	IsFeatured     bool             `json:"is_featured"`
+	CreatedAt      time.Time        `json:"created_at"`
+	UpdatedAt      time.Time        `json:"updated_at"`
 }

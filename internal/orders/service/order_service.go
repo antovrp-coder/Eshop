@@ -1,23 +1,12 @@
+// Package service handles order creation, cancellation, and queries against PostgreSQL.
 package service
-
-/**
- * ============================================================================
- * SERVICE: Orders CQRS Service (Commands & Queries)
- * BOUNDED CONTEXT: Orders
- * PATTERN: Command Query Responsibility Segregation (CQRS)
- * 
- * WHY CQRS SEPARATION?
- * - Commands (PlaceOrder, CancelOrder, UpdateStatus): Heavy transactional consistency,
- *   Saga orchestration, PostgreSQL ACID write, and outbox event publishing.
- * - Queries (GetOrder, ListOrders): Direct read-optimized models served from PostgreSQL
- *   read replicas and cached in Redis.
- * ============================================================================
- */
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
-	"sync"
+	"fmt"
 
 	"github.com/stylehome/eshop/internal/orders/application"
 	"github.com/stylehome/eshop/internal/orders/domain"
@@ -28,75 +17,176 @@ var (
 )
 
 type Service struct {
-	mu           sync.RWMutex
-	orders       map[string]*domain.Order
-	userOrders   map[string][]string // userID -> []orderID
+	db           *sql.DB
 	orchestrator *application.OrderSagaOrchestrator
 }
 
-func NewService(orchestrator *application.OrderSagaOrchestrator) *Service {
+func NewService(db *sql.DB, orchestrator *application.OrderSagaOrchestrator) *Service {
 	return &Service{
-		orders:       make(map[string]*domain.Order),
-		userOrders:   make(map[string][]string),
+		db:           db,
 		orchestrator: orchestrator,
 	}
 }
 
-// PlaceOrder executes the CQRS Command via Saga Orchestrator
+// PlaceOrder runs the checkout saga and persists the resulting order in PostgreSQL.
 func (s *Service) PlaceOrder(ctx context.Context, cmd application.PlaceOrderCommand) (*domain.Order, error) {
-	order, err := s.orchestrator.Execute(ctx, cmd)
-	if err != nil {
-		return nil, err
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	s.orders[order.ID] = order
-	s.userOrders[order.UserID] = append(s.userOrders[order.UserID], order.ID)
-	return order, nil
+	return s.orchestrator.Execute(ctx, cmd)
 }
 
-// CancelOrder executes cancellation command
+// CancelOrder validates ownership and state transition, then updates order_schema.orders.
 func (s *Service) CancelOrder(ctx context.Context, orderID string, userID string, reason string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
 
-	order, exists := s.orders[orderID]
-	if !exists {
+	var ownerID, status string
+	err = tx.QueryRowContext(ctx, `
+		SELECT user_id, status
+		FROM order_schema.orders
+		WHERE id = $1
+		FOR UPDATE
+	`, orderID).Scan(&ownerID, &status)
+	if errors.Is(err, sql.ErrNoRows) {
 		return ErrOrderNotFound
 	}
-
-	if order.UserID != userID {
+	if err != nil {
+		return err
+	}
+	if ownerID != userID {
 		return errors.New("unauthorized to cancel this order")
 	}
 
-	return order.TransitionTo(domain.StatusCancelled)
+	order := &domain.Order{ID: orderID, Status: domain.OrderStatus(status)}
+	if err := order.TransitionTo(domain.StatusCancelled); err != nil {
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE order_schema.orders
+		SET status = $1, updated_at = NOW()
+		WHERE id = $2
+	`, order.Status, orderID); err != nil {
+		return err
+	}
+
+	return tx.Commit()
 }
 
-// GetOrderByID provides fast query lookups (CQRS Query Path)
+// GetOrderByID returns an order and its line items from PostgreSQL.
 func (s *Service) GetOrderByID(ctx context.Context, orderID string) (*domain.Order, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT
+			id, order_number, user_id, status,
+			subtotal_cents, discount_cents, shipping_cents, tax_cents, grand_total_cents,
+			currency, shipping_address::text, billing_address::text, payment_method,
+			COALESCE(reservation_id::text, ''), COALESCE(transaction_id::text, ''),
+			COALESCE(tracking_number, ''), COALESCE(carrier, ''), COALESCE(idempotency_key, ''),
+			created_at, updated_at
+		FROM order_schema.orders
+		WHERE id = $1
+	`, orderID)
+	if err != nil {
+		return nil, fmt.Errorf("query order: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
 
-	order, exists := s.orders[orderID]
-	if !exists {
+	if !rows.Next() {
 		return nil, ErrOrderNotFound
+	}
+	order, err := scanOrderRow(rows)
+	if err != nil {
+		return nil, err
+	}
+	_ = rows.Close()
+
+	if err := s.loadOrderItems(ctx, order); err != nil {
+		return nil, err
 	}
 	return order, nil
 }
 
-// ListOrdersByUser retrieves customer order history (CQRS Query Path)
-func (s *Service) ListOrdersByUser(ctx context.Context, userID string) []*domain.Order {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+// ListOrdersByUser returns a user's orders from PostgreSQL, newest first.
+func (s *Service) ListOrdersByUser(ctx context.Context, userID string) ([]*domain.Order, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT
+			id, order_number, user_id, status,
+			subtotal_cents, discount_cents, shipping_cents, tax_cents, grand_total_cents,
+			currency, shipping_address::text, billing_address::text, payment_method,
+			COALESCE(reservation_id::text, ''), COALESCE(transaction_id::text, ''),
+			COALESCE(tracking_number, ''), COALESCE(carrier, ''), COALESCE(idempotency_key, ''),
+			created_at, updated_at
+		FROM order_schema.orders
+		WHERE user_id = $1
+		ORDER BY created_at DESC
+	`, userID)
+	if err != nil {
+		return nil, fmt.Errorf("list orders: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
 
-	orderIDs := s.userOrders[userID]
-	var list []*domain.Order
-	for i := len(orderIDs) - 1; i >= 0; i-- { // Most recent first
-		if ord, exists := s.orders[orderIDs[i]]; exists {
-			list = append(list, ord)
+	orders := make([]*domain.Order, 0)
+	for rows.Next() {
+		ord, err := scanOrderRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		orders = append(orders, ord)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	for _, ord := range orders {
+		if err := s.loadOrderItems(ctx, ord); err != nil {
+			return nil, err
 		}
 	}
-	return list
+	return orders, nil
+}
+
+func scanOrderRow(rows *sql.Rows) (*domain.Order, error) {
+	o := &domain.Order{}
+	var status, shipJSON, billJSON string
+	if err := rows.Scan(
+		&o.ID, &o.OrderNumber, &o.UserID, &status,
+		&o.SubtotalCents, &o.DiscountCents, &o.ShippingCents, &o.TaxCents, &o.GrandTotalCents,
+		&o.Currency, &shipJSON, &billJSON, &o.PaymentMethod,
+		&o.ReservationID, &o.TransactionID,
+		&o.TrackingNumber, &o.Carrier, &o.IdempotencyKey,
+		&o.CreatedAt, &o.UpdatedAt,
+	); err != nil {
+		return nil, err
+	}
+	o.Status = domain.OrderStatus(status)
+	_ = json.Unmarshal([]byte(shipJSON), &o.ShippingAddress)
+	_ = json.Unmarshal([]byte(billJSON), &o.BillingAddress)
+	return o, nil
+}
+
+func (s *Service) loadOrderItems(ctx context.Context, o *domain.Order) error {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, product_id, variant_id, sku, title, COALESCE(variant_title, ''),
+		       unit_price_cents, total_price_cents, quantity, COALESCE(image_url, '')
+		FROM order_schema.order_items
+		WHERE order_id = $1
+	`, o.ID)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+
+	o.Items = make([]domain.OrderLineItem, 0)
+	for rows.Next() {
+		var it domain.OrderLineItem
+		if err := rows.Scan(
+			&it.ID, &it.ProductID, &it.VariantID, &it.SKU, &it.ProductTitle, &it.VariantTitle,
+			&it.UnitPriceCents, &it.TotalPriceCents, &it.Quantity, &it.ImageURL,
+		); err != nil {
+			return err
+		}
+		o.Items = append(o.Items, it)
+	}
+	return rows.Err()
 }

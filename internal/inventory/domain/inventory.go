@@ -1,18 +1,5 @@
+// Package domain defines inventory stock levels and temporary reservations.
 package domain
-
-/**
- * ============================================================================
- * DOMAIN: INVENTORY & STOCK LEDGER
- * BOUNDED CONTEXT: Inventory
- * PATTERN: DDD Aggregate Root & Invariant Protection
- * 
- * CORE INVARIANTS:
- * 1. An SKU's reserved quantity must never exceed available physical stock
- *    unless backorders are explicitly enabled.
- * 2. Stock reservations automatically expire after a configurable TTL (e.g. 15 mins)
- *    to prevent inventory lockup during abandoned checkout carts.
- * ============================================================================
- */
 
 import (
 	"errors"

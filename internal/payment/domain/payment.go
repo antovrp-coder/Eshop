@@ -1,17 +1,5 @@
+// Package domain defines payment transaction models and monetary values in minor units.
 package domain
-
-/**
- * ============================================================================
- * DOMAIN: PAYMENT TRANSACTIONS & LEDGER
- * BOUNDED CONTEXT: Payment
- * PATTERN: DDD Aggregate Root & PCI Tokenized Transactions
- * 
- * CORE ARCHITECTURAL RULES:
- * 1. Monies are strictly represented as integers in minor currency units (Cents).
- * 2. Raw card numbers are NEVER accepted or stored (PCI-DSS Level 1 compliance).
- * 3. Payment lifecycle transitions: PENDING -> AUTHORIZED -> CAPTURED -> REFUNDED / VOIDED.
- * ============================================================================
- */
 
 import (
 	"errors"

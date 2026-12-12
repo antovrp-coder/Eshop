@@ -1,19 +1,5 @@
+// Package events defines domain event topics and JSON payload structs.
 package events
-
-/**
- * ============================================================================
- * PACKAGE: internal/pkg/events
- * TECHNOLOGY: Apache Kafka Event Payload Definitions
- * PATTERN: Domain Events & Event-Driven Architecture (EDA)
- * 
- * WHY APACHE KAFKA DOMAIN EVENTS?
- * 1. Asynchronous Decoupling: Orders service can confirm order placement to the customer
- *    in <50ms without waiting for slow operations like sending confirmation emails,
- *    updating recommendation engines, or synchronizing accounting ERP systems.
- * 2. Event Streaming Durability: Kafka retains immutable event logs, allowing new
- *    microservices (like Analytics or Fraud Detection) to replay historical events.
- * ============================================================================
- */
 
 import "time"
 
@@ -62,11 +48,11 @@ type OrderItemData struct {
 
 type PaymentCapturedEvent struct {
 	BaseEvent
-	TransactionID   string `json:"transaction_id"`
-	OrderID         string `json:"order_id"`
-	AmountCents     int64  `json:"amount_cents"`
-	Currency        string `json:"currency"`
-	PaymentMethod   string `json:"payment_method"`
+	TransactionID    string `json:"transaction_id"`
+	OrderID          string `json:"order_id"`
+	AmountCents      int64  `json:"amount_cents"`
+	Currency         string `json:"currency"`
+	PaymentMethod    string `json:"payment_method"`
 	GatewayReference string `json:"gateway_reference"`
 }
 
