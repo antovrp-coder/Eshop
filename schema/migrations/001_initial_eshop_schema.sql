@@ -1,10 +1,5 @@
--- ============================================================================
--- STYLEHOME ESHOP DATABASE MIGRATION - POSTGRESQL
--- DATABASE: Eshop
--- DOMAINS: Auth, Catalog, Inventory, Cart, Orders, Payments, Outbox Events
--- ============================================================================
+-- Initial PostgreSQL schema for Eshop.
 
--- Create isolated schemas for Domain-Driven Design bounded contexts
 CREATE SCHEMA IF NOT EXISTS auth_schema;
 CREATE SCHEMA IF NOT EXISTS catalog_schema;
 CREATE SCHEMA IF NOT EXISTS inventory_schema;
@@ -13,9 +8,7 @@ CREATE SCHEMA IF NOT EXISTS order_schema;
 CREATE SCHEMA IF NOT EXISTS payment_schema;
 CREATE SCHEMA IF NOT EXISTS promotion_schema;
 
--- ============================================================================
--- 1. AUTH & USER DOMAIN
--- ============================================================================
+-- Auth and users
 
 CREATE TABLE IF NOT EXISTS auth_schema.users (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -57,9 +50,7 @@ CREATE TABLE IF NOT EXISTS auth_schema.refresh_tokens (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- ============================================================================
--- 2. CATALOG DOMAIN
--- ============================================================================
+-- Catalog
 
 CREATE TABLE IF NOT EXISTS catalog_schema.categories (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -119,9 +110,7 @@ CREATE TABLE IF NOT EXISTS catalog_schema.product_images (
     sort_order INT DEFAULT 0
 );
 
--- ============================================================================
--- 3. INVENTORY & STOCK DOMAIN (CQRS Optimized)
--- ============================================================================
+-- Inventory and reservations
 
 CREATE TABLE IF NOT EXISTS inventory_schema.warehouses (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -156,9 +145,7 @@ CREATE TABLE IF NOT EXISTS inventory_schema.stock_reservations (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- ============================================================================
--- 4. CART & PROMOTION DOMAIN
--- ============================================================================
+-- Cart and promotions
 
 CREATE TABLE IF NOT EXISTS cart_schema.carts (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -193,9 +180,7 @@ CREATE TABLE IF NOT EXISTS promotion_schema.coupons (
     is_active BOOLEAN DEFAULT TRUE
 );
 
--- ============================================================================
--- 5. ORDERS DOMAIN (CQRS Write Model + Outbox Pattern)
--- ============================================================================
+-- Orders
 
 CREATE TABLE IF NOT EXISTS order_schema.orders (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -235,9 +220,7 @@ CREATE TABLE IF NOT EXISTS order_schema.order_items (
     image_url TEXT
 );
 
--- ============================================================================
--- 6. PAYMENT DOMAIN (PCI Tokenization & Ledger)
--- ============================================================================
+-- Payments
 
 CREATE TABLE IF NOT EXISTS payment_schema.transactions (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -256,11 +239,7 @@ CREATE TABLE IF NOT EXISTS payment_schema.transactions (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- ============================================================================
--- 7. TRANSACTIONAL OUTBOX TABLES FOR KAFKA RELIABILITY
--- The Outbox Pattern guarantees that domain events are committed atomically
--- with the local PostgreSQL database transaction, ensuring Zero Lost Events.
--- ============================================================================
+-- Outbox events
 
 CREATE TABLE IF NOT EXISTS order_schema.outbox_events (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

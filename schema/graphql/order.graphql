@@ -1,17 +1,3 @@
-"""
-=============================================================================
-STYLEHOME ESHOP - GRAPHQL SCHEMA DEFINITIONS
-DOMAIN: CHECKOUT & ORDERS (CQRS Integration)
-TECHNOLOGY: GraphQL BFF invoking internal gRPC Command & Query pipelines
-
-WHY GRAPHQL FOR CHECKOUT & ORDERS?
-1. Client-Side Orchestration: Direct submission of checkout commands with client
-   idempotency keys, returning immediate order tracking entities.
-2. Real-Time Order Tracking: Queries structured for clean integration with React Query
-   and WebSocket subscriptions or polling.
-=============================================================================
-"""
-
 enum OrderStatus {
   PENDING_PAYMENT
   PAYMENT_CONFIRMED

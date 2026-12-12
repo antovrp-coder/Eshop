@@ -165,266 +165,171 @@ func stringField(m map[string]any, key string) string {
 	return strings.TrimSpace(v)
 }
 
-// Execute resolves GraphQL queries and mutations against PostgreSQL, Redis, and Elasticsearch services.
+// Execute parses the GraphQL operation and resolves root fields against backing services.
 func (h *Handler) Execute(ctx context.Context, req GraphQLRequest) GraphQLResponse {
-	q := strings.TrimSpace(req.Query)
+	op, err := ParseOperation(req.Query)
+	if err != nil {
+		return GraphQLResponse{Errors: []GraphQLError{{Message: fmt.Sprintf("invalid GraphQL query: %v", err)}}}
+	}
+
 	actorID, isUser := resolveActorID(ctx)
-
-	// 1. Mutation: addToCart
-	if strings.Contains(q, "addToCart") {
-		var variantID string
-		qty := 1
-		if req.Variables != nil {
-			if input, ok := req.Variables["input"].(map[string]any); ok {
-				if v, ok := input["variantId"].(string); ok {
-					variantID = strings.TrimSpace(v)
-				}
-				if qNum, ok := input["quantity"].(float64); ok && int(qNum) > 0 {
-					qty = int(qNum)
-				}
+	hasField := func(name string) bool {
+		for _, f := range op.Fields {
+			if f == name {
+				return true
 			}
 		}
-		if variantID == "" {
-			return GraphQLResponse{Errors: []GraphQLError{{Message: "variantId is required"}}}
-		}
-
-		v, productID, productTitle, err := h.catalogSvc.GetVariantByID(ctx, variantID)
-		if err != nil {
-			return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
-		}
-
-		item := &cartDomain.CartItem{
-			ProductID:      productID,
-			VariantID:      v.ID,
-			SKU:            v.SKU,
-			ProductTitle:   productTitle,
-			VariantTitle:   v.Title,
-			UnitPriceCents: v.PriceCents,
-			Quantity:       qty,
-			ImageURL:       v.ImageURL,
-		}
-
-		cart, err := h.cartSvc.AddItem(ctx, actorID, isUser, item)
-		if err != nil {
-			return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
-		}
-		return GraphQLResponse{Data: map[string]any{"addToCart": cart}}
+		return false
 	}
 
-	// 2. Mutation: updateCartItemQuantity
-	if strings.Contains(q, "updateCartItemQuantity") {
-		var itemID string
-		var qty int
-		if req.Variables != nil {
-			if input, ok := req.Variables["input"].(map[string]any); ok {
-				if id, ok := input["cartItemId"].(string); ok {
-					itemID = id
-				}
-				if qNum, ok := input["quantity"].(float64); ok {
-					qty = int(qNum)
-				}
-			}
-		}
-		cart, err := h.cartSvc.UpdateItemQuantity(ctx, actorID, itemID, qty)
-		if err != nil {
-			return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
-		}
-		return GraphQLResponse{Data: map[string]any{"updateCartItemQuantity": cart}}
-	}
-
-	// 3. Mutation: applyCoupon
-	if strings.Contains(q, "applyCoupon") {
-		var code string
-		if req.Variables != nil {
-			if c, ok := req.Variables["code"].(string); ok {
-				code = c
-			}
-		}
-		cart, err := h.cartSvc.ApplyCoupon(ctx, actorID, code)
-		if err != nil {
-			return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
-		}
-		return GraphQLResponse{Data: map[string]any{"applyCoupon": cart}}
-	}
-
-	// 4. Mutation: placeOrder
-	if strings.Contains(q, "placeOrder") {
-		shipping, billing, paymentMethod, paymentToken, idempKey, err := ParsePlaceOrderInput(req.Variables)
-		if err != nil {
-			return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
-		}
-
-		cart, err := h.cartSvc.GetOrCreateCart(ctx, actorID, isUser)
-		if err != nil {
-			return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
-		}
-		if len(cart.Items) == 0 {
-			return GraphQLResponse{Errors: []GraphQLError{{Message: "Cart is empty"}}}
-		}
-
-		if idempKey == "" {
-			idempKey = fmt.Sprintf("order_%s_%d", actorID, cart.UpdatedAt.UnixNano())
-		}
-
-		lineItems := make([]ordersDomain.OrderLineItem, 0, len(cart.Items))
-		for _, it := range cart.Items {
-			lineItems = append(lineItems, ordersDomain.OrderLineItem{
-				ProductID:       it.ProductID,
-				VariantID:       it.VariantID,
-				SKU:             it.SKU,
-				ProductTitle:    it.ProductTitle,
-				VariantTitle:    it.VariantTitle,
-				UnitPriceCents:  it.UnitPriceCents,
-				TotalPriceCents: it.TotalPriceCents(),
-				Quantity:        it.Quantity,
-				ImageURL:        it.ImageURL,
-			})
-		}
-
-		cmd := ordersApplication.PlaceOrderCommand{
-			UserID:          actorID,
-			IdempotencyKey:  idempKey,
-			Items:           lineItems,
-			ShippingAddress: shipping,
-			BillingAddress:  billing,
-			PaymentMethod:   paymentMethod,
-			PaymentToken:    paymentToken,
-			SubtotalCents:   cart.SubtotalCents,
-			DiscountCents:   cart.DiscountCents,
-			ShippingCents:   cart.ShippingCents,
-			TaxCents:        cart.TaxCents,
-			GrandTotalCents: cart.GrandTotalCents,
-		}
-
-		order, err := h.ordersSvc.PlaceOrder(ctx, cmd)
-		if err != nil {
-			return GraphQLResponse{Data: map[string]any{
-				"placeOrder": map[string]any{
-					"success":      false,
-					"errorMessage": err.Error(),
-				},
-			}}
-		}
-
-		_ = h.cartSvc.ClearCart(ctx, actorID)
-
-		return GraphQLResponse{Data: map[string]any{
-			"placeOrder": map[string]any{
-				"success":       true,
-				"order":         order,
-				"transactionId": order.TransactionID,
-			},
-		}}
-	}
-
-	// 5. Query: searchProducts
-	if strings.Contains(q, "searchProducts") {
-		var input searchService.SearchQueryInput
-		if req.Variables != nil {
-			if rawInput, ok := req.Variables["input"].(map[string]any); ok {
-				if queryStr, ok := rawInput["query"].(string); ok {
-					input.Query = queryStr
-				}
-				if cat, ok := rawInput["categorySlug"].(string); ok {
-					input.CategorySlug = cat
-				}
-				if sort, ok := rawInput["sortBy"].(string); ok {
-					input.SortBy = sort
-				}
-				if brands, ok := rawInput["brands"].([]any); ok {
-					for _, b := range brands {
-						if bs, ok := b.(string); ok {
-							input.Brands = append(input.Brands, bs)
-						}
+	if op.Type == "mutation" {
+		switch op.Fields[0] {
+		case "addToCart":
+			var variantID string
+			qty := 1
+			if req.Variables != nil {
+				if input, ok := req.Variables["input"].(map[string]any); ok {
+					if v, ok := input["variantId"].(string); ok {
+						variantID = strings.TrimSpace(v)
+					}
+					if qNum, ok := input["quantity"].(float64); ok && int(qNum) > 0 {
+						qty = int(qNum)
 					}
 				}
-				if minP, ok := rawInput["minPrice"].(float64); ok {
-					input.MinPrice = int64(minP)
-				}
-				if maxP, ok := rawInput["maxPrice"].(float64); ok {
-					input.MaxPrice = int64(maxP)
-				}
-				if pg, ok := rawInput["page"].(float64); ok {
-					input.Page = int(pg)
-				}
-				if lim, ok := rawInput["limit"].(float64); ok {
-					input.Limit = int(lim)
+			}
+			if variantID == "" {
+				return GraphQLResponse{Errors: []GraphQLError{{Message: "variantId is required"}}}
+			}
+
+			v, productID, productTitle, err := h.catalogSvc.GetVariantByID(ctx, variantID)
+			if err != nil {
+				return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
+			}
+
+			item := &cartDomain.CartItem{
+				ProductID:      productID,
+				VariantID:      v.ID,
+				SKU:            v.SKU,
+				ProductTitle:   productTitle,
+				VariantTitle:   v.Title,
+				UnitPriceCents: v.PriceCents,
+				Quantity:       qty,
+				ImageURL:       v.ImageURL,
+			}
+
+			cart, err := h.cartSvc.AddItem(ctx, actorID, isUser, item)
+			if err != nil {
+				return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
+			}
+			return GraphQLResponse{Data: map[string]any{"addToCart": cart}}
+
+		case "updateCartItemQuantity":
+			var itemID string
+			var qty int
+			if req.Variables != nil {
+				if input, ok := req.Variables["input"].(map[string]any); ok {
+					if id, ok := input["cartItemId"].(string); ok {
+						itemID = id
+					}
+					if qNum, ok := input["quantity"].(float64); ok {
+						qty = int(qNum)
+					}
 				}
 			}
-		}
-		res, err := h.searchSvc.Search(ctx, input)
-		if err != nil {
-			return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
-		}
-		return GraphQLResponse{Data: map[string]any{"searchProducts": res}}
-	}
-
-	// 6. Query: searchSuggestions
-	if strings.Contains(q, "searchSuggestions") {
-		prefix := ""
-		if req.Variables != nil {
-			if p, ok := req.Variables["prefix"].(string); ok {
-				prefix = p
+			cart, err := h.cartSvc.UpdateItemQuantity(ctx, actorID, itemID, qty)
+			if err != nil {
+				return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
 			}
-		}
-		suggestions, err := h.searchSvc.Autocomplete(ctx, prefix)
-		if err != nil {
-			return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
-		}
-		return GraphQLResponse{Data: map[string]any{"searchSuggestions": suggestions}}
-	}
+			return GraphQLResponse{Data: map[string]any{"updateCartItemQuantity": cart}}
 
-	// 7. Query: productBySlug
-	if strings.Contains(q, "productBySlug") {
-		var slug string
-		if req.Variables != nil {
-			if s, ok := req.Variables["slug"].(string); ok {
-				slug = s
+		case "applyCoupon":
+			var code string
+			if req.Variables != nil {
+				if c, ok := req.Variables["code"].(string); ok {
+					code = c
+				}
 			}
-		}
-		p, err := h.catalogSvc.GetProductBySlug(ctx, slug)
-		if err != nil {
-			return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
-		}
-		return GraphQLResponse{Data: map[string]any{"productBySlug": p}}
-	}
+			cart, err := h.cartSvc.ApplyCoupon(ctx, actorID, code)
+			if err != nil {
+				return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
+			}
+			return GraphQLResponse{Data: map[string]any{"applyCoupon": cart}}
 
-	// 8. Query: categories
-	if strings.Contains(q, "categories") {
-		cats, err := h.catalogSvc.ListCategories(ctx)
-		if err != nil {
-			return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
-		}
-		return GraphQLResponse{Data: map[string]any{"categories": cats}}
-	}
+		case "placeOrder":
+			shipping, billing, paymentMethod, paymentToken, idempKey, err := ParsePlaceOrderInput(req.Variables)
+			if err != nil {
+				return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
+			}
 
-	// 9. Query: cart
-	if strings.Contains(q, "cart") {
-		cart, err := h.cartSvc.GetOrCreateCart(ctx, actorID, isUser)
-		if err != nil {
-			return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
-		}
-		return GraphQLResponse{Data: map[string]any{"cart": cart}}
-	}
+			cart, err := h.cartSvc.GetOrCreateCart(ctx, actorID, isUser)
+			if err != nil {
+				return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
+			}
+			if len(cart.Items) == 0 {
+				return GraphQLResponse{Errors: []GraphQLError{{Message: "Cart is empty"}}}
+			}
 
-	// 10. Query: myOrders
-	if strings.Contains(q, "myOrders") {
-		orders, err := h.ordersSvc.ListOrdersByUser(ctx, actorID)
-		if err != nil {
-			return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
-		}
-		return GraphQLResponse{Data: map[string]any{
-			"myOrders": map[string]any{
-				"orders": orders,
-				"pageInfo": map[string]any{
-					"totalItems": len(orders),
+			if idempKey == "" {
+				idempKey = fmt.Sprintf("order_%s_%d", actorID, cart.UpdatedAt.UnixNano())
+			}
+
+			lineItems := make([]ordersDomain.OrderLineItem, 0, len(cart.Items))
+			for _, it := range cart.Items {
+				lineItems = append(lineItems, ordersDomain.OrderLineItem{
+					ProductID:       it.ProductID,
+					VariantID:       it.VariantID,
+					SKU:             it.SKU,
+					ProductTitle:    it.ProductTitle,
+					VariantTitle:    it.VariantTitle,
+					UnitPriceCents:  it.UnitPriceCents,
+					TotalPriceCents: it.TotalPriceCents(),
+					Quantity:        it.Quantity,
+					ImageURL:        it.ImageURL,
+				})
+			}
+
+			cmd := ordersApplication.PlaceOrderCommand{
+				UserID:          actorID,
+				IdempotencyKey:  idempKey,
+				Items:           lineItems,
+				ShippingAddress: shipping,
+				BillingAddress:  billing,
+				PaymentMethod:   paymentMethod,
+				PaymentToken:    paymentToken,
+				SubtotalCents:   cart.SubtotalCents,
+				DiscountCents:   cart.DiscountCents,
+				ShippingCents:   cart.ShippingCents,
+				TaxCents:        cart.TaxCents,
+				GrandTotalCents: cart.GrandTotalCents,
+			}
+
+			order, err := h.ordersSvc.PlaceOrder(ctx, cmd)
+			if err != nil {
+				return GraphQLResponse{Data: map[string]any{
+					"placeOrder": map[string]any{
+						"success":      false,
+						"errorMessage": err.Error(),
+					},
+				}}
+			}
+
+			_ = h.cartSvc.ClearCart(ctx, actorID)
+
+			return GraphQLResponse{Data: map[string]any{
+				"placeOrder": map[string]any{
+					"success":       true,
+					"order":         order,
+					"transactionId": order.TransactionID,
 				},
-			},
-		}}
+			}}
+
+		default:
+			return GraphQLResponse{Errors: []GraphQLError{{Message: fmt.Sprintf("unknown mutation field %q", op.Fields[0])}}}
+		}
 	}
 
-	// Aggregate home page data concurrently across catalog and cart services.
-	if strings.Contains(q, "HomeAggregate") || strings.Contains(q, "products") {
+	// Queries: support parallel execution when multiple root fields are selected.
+	if op.Name == "HomeAggregate" || (hasField("products") && len(op.Fields) > 1) {
 		var wg sync.WaitGroup
 		var prods []*catalogDomain.Product
 		var cats []*catalogDomain.Category
@@ -459,9 +364,112 @@ func (h *Handler) Execute(ctx context.Context, req GraphQLRequest) GraphQLRespon
 		}}
 	}
 
-	prods, err := h.catalogSvc.ListAllProducts(ctx)
-	if err != nil {
-		return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error()}}}
+	data := make(map[string]any, len(op.Fields))
+	for _, field := range op.Fields {
+		switch field {
+		case "searchProducts":
+			var input searchService.SearchQueryInput
+			if req.Variables != nil {
+				if rawInput, ok := req.Variables["input"].(map[string]any); ok {
+					if queryStr, ok := rawInput["query"].(string); ok {
+						input.Query = queryStr
+					}
+					if cat, ok := rawInput["categorySlug"].(string); ok {
+						input.CategorySlug = cat
+					}
+					if sort, ok := rawInput["sortBy"].(string); ok {
+						input.SortBy = sort
+					}
+					if brands, ok := rawInput["brands"].([]any); ok {
+						for _, b := range brands {
+							if bs, ok := b.(string); ok {
+								input.Brands = append(input.Brands, bs)
+							}
+						}
+					}
+					if minP, ok := rawInput["minPrice"].(float64); ok {
+						input.MinPrice = int64(minP)
+					}
+					if maxP, ok := rawInput["maxPrice"].(float64); ok {
+						input.MaxPrice = int64(maxP)
+					}
+					if pg, ok := rawInput["page"].(float64); ok {
+						input.Page = int(pg)
+					}
+					if lim, ok := rawInput["limit"].(float64); ok {
+						input.Limit = int(lim)
+					}
+				}
+			}
+			res, err := h.searchSvc.Search(ctx, input)
+			if err != nil {
+				return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error(), Path: []string{field}}}}
+			}
+			data[field] = res
+
+		case "searchSuggestions":
+			prefix := ""
+			if req.Variables != nil {
+				if p, ok := req.Variables["prefix"].(string); ok {
+					prefix = p
+				}
+			}
+			suggestions, err := h.searchSvc.Autocomplete(ctx, prefix)
+			if err != nil {
+				return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error(), Path: []string{field}}}}
+			}
+			data[field] = suggestions
+
+		case "productBySlug":
+			var slug string
+			if req.Variables != nil {
+				if s, ok := req.Variables["slug"].(string); ok {
+					slug = s
+				}
+			}
+			p, err := h.catalogSvc.GetProductBySlug(ctx, slug)
+			if err != nil {
+				return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error(), Path: []string{field}}}}
+			}
+			data[field] = p
+
+		case "categories":
+			cats, err := h.catalogSvc.ListCategories(ctx)
+			if err != nil {
+				return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error(), Path: []string{field}}}}
+			}
+			data[field] = cats
+
+		case "cart":
+			cart, err := h.cartSvc.GetOrCreateCart(ctx, actorID, isUser)
+			if err != nil {
+				return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error(), Path: []string{field}}}}
+			}
+			data[field] = cart
+
+		case "myOrders":
+			orders, err := h.ordersSvc.ListOrdersByUser(ctx, actorID)
+			if err != nil {
+				return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error(), Path: []string{field}}}}
+			}
+			data[field] = map[string]any{
+				"orders": orders,
+				"pageInfo": map[string]any{
+					"totalItems": len(orders),
+				},
+			}
+
+		case "products":
+			prods, err := h.catalogSvc.ListAllProducts(ctx)
+			if err != nil {
+				return GraphQLResponse{Errors: []GraphQLError{{Message: err.Error(), Path: []string{field}}}}
+			}
+			data[field] = prods
+
+		default:
+			return GraphQLResponse{Errors: []GraphQLError{{Message: fmt.Sprintf("unknown query field %q", field), Path: []string{field}}}}
+		}
 	}
-	return GraphQLResponse{Data: map[string]any{"products": prods}}
+
+	return GraphQLResponse{Data: data}
 }

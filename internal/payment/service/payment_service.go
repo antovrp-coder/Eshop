@@ -1,14 +1,18 @@
-// Package service handles idempotent payment authorization and capture backed by PostgreSQL and Redis.
+// Package service handles idempotent payment authorization and capture backed by PostgreSQL, Redis, and Stripe HTTP API.
 package service
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -24,27 +28,109 @@ type GatewayAdapter interface {
 	Refund(ctx context.Context, gatewayRef string, amount domain.Money) error
 }
 
-// SimulatedGateway is a deterministic test gateway adapter for tokenized authorizations.
-type SimulatedGateway struct{}
+// StripeHTTPGateway calls the Stripe Charges/Refunds REST API over HTTPS.
+type StripeHTTPGateway struct {
+	baseURL    string
+	secretKey  string
+	httpClient *http.Client
+}
 
-func (g *SimulatedGateway) Authorize(ctx context.Context, amount domain.Money, token string) (string, error) {
+func NewStripeHTTPGateway(baseURL, secretKey string) *StripeHTTPGateway {
+	if baseURL == "" {
+		baseURL = os.Getenv("STRIPE_API_URL")
+	}
+	if baseURL == "" {
+		baseURL = "https://api.stripe.com"
+	}
+	if secretKey == "" {
+		secretKey = os.Getenv("STRIPE_SECRET_KEY")
+	}
+	return &StripeHTTPGateway{
+		baseURL:    strings.TrimRight(baseURL, "/"),
+		secretKey:  secretKey,
+		httpClient: &http.Client{Timeout: 10 * time.Second},
+	}
+}
+
+func (g *StripeHTTPGateway) Authorize(ctx context.Context, amount domain.Money, token string) (string, error) {
 	if token == "" {
 		return "", errors.New("payment token is required")
 	}
-	if token == "tok_fail" {
-		return "", errors.New("insufficient funds or card declined")
+	if g.secretKey == "" {
+		return "", errors.New("STRIPE_SECRET_KEY is not configured")
 	}
-	bytes := make([]byte, 10)
-	_, _ = rand.Read(bytes)
-	return "ch_gw_" + hex.EncodeToString(bytes), nil
+
+	form := url.Values{}
+	form.Set("amount", strconv.FormatInt(amount.AmountInCents, 10))
+	form.Set("currency", strings.ToLower(amount.Currency))
+	form.Set("source", token)
+	form.Set("capture", "false")
+
+	body, err := g.postForm(ctx, "/v1/charges", form)
+	if err != nil {
+		return "", err
+	}
+
+	var parsed struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil || parsed.ID == "" {
+		return "", errors.New("invalid charge response from payment gateway")
+	}
+	return parsed.ID, nil
 }
 
-func (g *SimulatedGateway) Capture(ctx context.Context, gatewayRef string, amount domain.Money) error {
-	return nil
+func (g *StripeHTTPGateway) Capture(ctx context.Context, gatewayRef string, amount domain.Money) error {
+	if g.secretKey == "" {
+		return errors.New("STRIPE_SECRET_KEY is not configured")
+	}
+	form := url.Values{}
+	form.Set("amount", strconv.FormatInt(amount.AmountInCents, 10))
+	_, err := g.postForm(ctx, "/v1/charges/"+url.PathEscape(gatewayRef)+"/capture", form)
+	return err
 }
 
-func (g *SimulatedGateway) Refund(ctx context.Context, gatewayRef string, amount domain.Money) error {
-	return nil
+func (g *StripeHTTPGateway) Refund(ctx context.Context, gatewayRef string, amount domain.Money) error {
+	if g.secretKey == "" {
+		return errors.New("STRIPE_SECRET_KEY is not configured")
+	}
+	form := url.Values{}
+	form.Set("charge", gatewayRef)
+	form.Set("amount", strconv.FormatInt(amount.AmountInCents, 10))
+	_, err := g.postForm(ctx, "/v1/refunds", form)
+	return err
+}
+
+func (g *StripeHTTPGateway) postForm(ctx context.Context, path string, form url.Values) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.baseURL+path, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.SetBasicAuth(g.secretKey, "")
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := g.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("payment gateway request: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 300 {
+		var apiErr struct {
+			Error struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(raw, &apiErr) == nil && apiErr.Error.Message != "" {
+			return nil, errors.New(apiErr.Error.Message)
+		}
+		return nil, fmt.Errorf("payment gateway returned HTTP %d", resp.StatusCode)
+	}
+	return raw, nil
 }
 
 type Service struct {
@@ -55,7 +141,7 @@ type Service struct {
 
 func NewService(db *sql.DB, idempotencyMgr *idempotency.Manager, gateway GatewayAdapter) *Service {
 	if gateway == nil {
-		gateway = &SimulatedGateway{}
+		gateway = NewStripeHTTPGateway("", "")
 	}
 	return &Service{
 		db:          db,
@@ -96,7 +182,6 @@ func (s *Service) Authorize(ctx context.Context, req AuthRequest) (*AuthResponse
 			if err := json.Unmarshal(cached.Response, &replay); err == nil && replay.TransactionID != "" {
 				return &replay, nil
 			}
-			// Fallback to PostgreSQL lookup by idempotency key
 			var txID, status, failMsg string
 			err := s.db.QueryRowContext(ctx, `
 				SELECT id, status, COALESCE(failure_message, '')

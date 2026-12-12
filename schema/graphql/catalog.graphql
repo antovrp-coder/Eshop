@@ -1,17 +1,3 @@
-"""
-=============================================================================
-STYLEHOME ESHOP - GRAPHQL SCHEMA DEFINITIONS
-DOMAIN: CATALOG, SEARCH & DISCOVERY
-TECHNOLOGY: GraphQL BFF integrating Elasticsearch & PostgreSQL
-
-WHY ELASTICSEARCH INTEGRATION HERE?
-1. Full-Text Search: Uses edge n-grams, fuzzy matching, and phonetic analyzers.
-2. Faceted Aggregations: Dynamically computes brand counts, price histograms, and attribute
-   filter buckets in sub-millisecond response times.
-3. Suggestion & Autocomplete: Provides instant completion queries for search bars.
-=============================================================================
-"""
-
 type Money {
   amountInCents: Int!
   currency: String!

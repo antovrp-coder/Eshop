@@ -50,3 +50,47 @@ func TestParsePlaceOrderInputValidation(t *testing.T) {
 		t.Fatalf("unexpected payment fields: method=%q token=%q idemp=%q", method, token, idemp)
 	}
 }
+
+func TestParseOperation(t *testing.T) {
+	op, err := ParseOperation(`
+		# fetch search results
+		query SearchProducts($input: SearchProductsInput!) {
+			results: searchProducts(input: $input) {
+				products
+				total_count
+			}
+		}
+	`)
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	if op.Type != "query" || op.Name != "SearchProducts" {
+		t.Fatalf("got type=%q name=%q, want query/SearchProducts", op.Type, op.Name)
+	}
+	if len(op.Fields) != 1 || op.Fields[0] != "searchProducts" {
+		t.Fatalf("got fields=%v, want [searchProducts]", op.Fields)
+	}
+
+	mut, err := ParseOperation(`mutation PlaceOrder($input: PlaceOrderInput!) { placeOrder(input: $input) }`)
+	if err != nil {
+		t.Fatalf("unexpected mutation parse error: %v", err)
+	}
+	if mut.Type != "mutation" || len(mut.Fields) != 1 || mut.Fields[0] != "placeOrder" {
+		t.Fatalf("unexpected mutation parsed: %+v", mut)
+	}
+
+	// Comments mentioning another operation must not confuse field dispatch
+	q2, err := ParseOperation(`{ # placeOrder
+		categories { slug name }
+	}`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(q2.Fields) != 1 || q2.Fields[0] != "categories" {
+		t.Fatalf("got fields=%v, want [categories]", q2.Fields)
+	}
+
+	if _, err := ParseOperation(`query Broken { categories `); err == nil {
+		t.Fatal("expected syntax error for unterminated selection set")
+	}
+}

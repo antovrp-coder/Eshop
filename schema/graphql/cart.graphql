@@ -1,17 +1,3 @@
-"""
-=============================================================================
-STYLEHOME ESHOP - GRAPHQL SCHEMA DEFINITIONS
-DOMAIN: CART & PROMOTIONS
-TECHNOLOGY: GraphQL BFF + Redis Active Sessions / PostgreSQL Persistence
-
-WHY GRAPHQL MUTATIONS FOR CART?
-1. Atomic Optimistic UI: React can dispatch mutations and receive the re-calculated
-   cart subtotal, discount lines, tax, and estimated shipping in a single reactive update.
-2. Guest-to-User Seamless Merge: Transparent handling of anonymous session carts
-   migrating to persistent user carts upon login.
-=============================================================================
-"""
-
 type CartItem {
   id: ID!
   variantId: ID!

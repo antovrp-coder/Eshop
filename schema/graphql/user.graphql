@@ -1,17 +1,3 @@
-"""
-=============================================================================
-STYLEHOME ESHOP - GRAPHQL SCHEMA DEFINITIONS
-DOMAIN: USER & AUTHENTICATION
-TECHNOLOGY: GraphQL Schema Definition Language (SDL) for Backend-For-Frontend (BFF)
-
-BENEFITS OF GRAPHQL FOR USER DOMAIN:
-1. Declarative Data Fetching: React clients query exact user profile fields,
-   avoiding over-fetching sensitive internal fields.
-2. Unified Auth State: Resolves profile, addresses, wishlists, and active tokens
-   in a single roundtrip to optimize mobile/SPA initial render times.
-=============================================================================
-"""
-
 enum Role {
   CUSTOMER
   ADMIN

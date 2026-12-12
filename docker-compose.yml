@@ -101,6 +101,8 @@ services:
       ELASTICSEARCH_URL: http://elasticsearch:9200
       KAFKA_BROKERS: kafka:29092
       JWT_SECRET: change_me_in_production
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      STRIPE_API_URL: ${STRIPE_API_URL:-https://api.stripe.com}
       AUTO_MIGRATE: "false"
     ports:
       - "8080:8080"
